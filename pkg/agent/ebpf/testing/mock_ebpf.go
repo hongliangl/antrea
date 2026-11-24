@@ -31,6 +31,7 @@ import (
 	config "antrea.io/antrea/v2/pkg/agent/config"
 	ebpf "antrea.io/antrea/v2/pkg/agent/ebpf"
 	gomock "go.uber.org/mock/gomock"
+	v1 "k8s.io/api/core/v1"
 )
 
 // MockInterface is a mock of Interface interface.
@@ -58,17 +59,17 @@ func (m *MockInterface) EXPECT() *MockInterfaceMockRecorder {
 }
 
 // AddPodRoute mocks base method.
-func (m *MockInterface) AddPodRoute(podCIDR *net.IPNet, nextHop net.IP) error {
+func (m *MockInterface) AddPodRoute(podCIDR *net.IPNet) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AddPodRoute", podCIDR, nextHop)
+	ret := m.ctrl.Call(m, "AddPodRoute", podCIDR)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // AddPodRoute indicates an expected call of AddPodRoute.
-func (mr *MockInterfaceMockRecorder) AddPodRoute(podCIDR, nextHop any) *gomock.Call {
+func (mr *MockInterfaceMockRecorder) AddPodRoute(podCIDR any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddPodRoute", reflect.TypeOf((*MockInterface)(nil).AddPodRoute), podCIDR, nextHop)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddPodRoute", reflect.TypeOf((*MockInterface)(nil).AddPodRoute), podCIDR)
 }
 
 // Close mocks base method.
@@ -138,4 +139,18 @@ func (m *MockInterface) Stats() (ebpf.Stats, error) {
 func (mr *MockInterfaceMockRecorder) Stats() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Stats", reflect.TypeOf((*MockInterface)(nil).Stats))
+}
+
+// SyncServices mocks base method.
+func (m *MockInterface) SyncServices(ipFamily v1.IPFamily, frontends []ebpf.ServiceFrontend) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SyncServices", ipFamily, frontends)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SyncServices indicates an expected call of SyncServices.
+func (mr *MockInterfaceMockRecorder) SyncServices(ipFamily, frontends any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncServices", reflect.TypeOf((*MockInterface)(nil).SyncServices), ipFamily, frontends)
 }

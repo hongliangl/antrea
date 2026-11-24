@@ -17,8 +17,9 @@ These are prototype measurements from a Kind cluster on a MacBook Pro, not produ
 capacity claims. The framework is Alpha and disabled by default. The next step is to
 validate its value and operational behavior on representative Linux deployments.
 
-The implementation intentionally stays narrow: no eBPF NAT, no eBPF conntrack, no
-five-tuple flow cache, and no Agent-managed IP-to-MAC discovery. It uses an Antrea-owned
+The implementation uses OVS Service NAT and kernel neighbor discovery. The Service
+extension adds frontend whitelists and shared directional route caches, described in
+[eBPF Service Forwarding](ebpf-service-forwarding.md). It uses an Antrea-owned
 build-time generator and runtime loader, without introducing a third-party eBPF loader.
 
 ## 1. What changes in the packet path
@@ -46,14 +47,15 @@ The eBPF path runs at TC ingress, before that host IP-forwarding path:
 For an eligible packet, the program:
 
 1. Checks the IP family, protocol, and local/remote Pod address ranges.
-2. Selects the peer Node from the Pod-CIDR route map, or the local Pod destination on return.
-3. Uses `bpf_fib_lookup` to obtain the output interface and actual next hop.
+2. Checks the remote Pod source or destination against the eligible Pod-CIDR map.
+3. Uses `bpf_fib_lookup` on the destination Pod IP to obtain the output interface and next hop.
 4. Checks MTU suitability, including segment sizes of GRO aggregates when necessary.
 5. Decrements TTL or Hop Limit, updating the IPv4 header checksum where required.
 6. Calls `bpf_redirect_neigh`; kernel neighbor output handles Ethernet addressing and transmission.
 
-The program still performs routing work on each packet. The saving comes from avoiding
-the normal host IP-forwarding and netfilter path, not from eliminating route lookup.
+The program resolves routes on cache misses and expiration. Every packet still checks
+MTU and TTL/Hop Limit and uses kernel neighbor output. Acceleration bypasses the normal
+host IP-forwarding and netfilter path.
 
 Both directions have acceleration programs. Path selection is nevertheless per packet;
 the framework does not promise connection-level path pinning.
@@ -76,8 +78,8 @@ the framework does not promise connection-level path pinning.
 
 ![Userspace and kernel map interaction](../assets/ebpf-host-forwarding-maps.svg)
 
-*Figure 2. Go updates kernel maps; packet programs read those same maps and update counters.
-There is no per-packet callback into the Agent.*
+*Figure 2. Pod CIDR, configuration and counter maps. The Service extension also adds
+frontend whitelists and forwarding caches. Go and packet programs access kernel maps.*
 
 The Node route controller retains the normal kernel routes and mirrors eligible remote
 Pod CIDRs into the eBPF client. Each address family has its own longest-prefix-match map.
@@ -85,28 +87,30 @@ Changing a route updates a map entry; it does not reload or reattach the program
 
 | Kernel map | Content | Agent access | Packet-program access |
 | --- | --- | --- | --- |
-| `pod_routes` | IPv4 Pod CIDR to peer Node IPv4 address | Add/delete CIDR entries | Longest-prefix lookup |
-| `pod_routes6` | IPv6 Pod CIDR to peer Node IPv6 address | Add/delete CIDR entries | Longest-prefix lookup |
+| `pod_routes` | Eligible remote IPv4 Pod CIDRs | Add/delete CIDR entries | Longest-prefix lookup |
+| `pod_routes6` | Eligible remote IPv6 Pod CIDRs | Add/delete CIDR entries | Longest-prefix lookup |
 | `node_config` | Local CIDRs, gateway addresses, interface MTUs and gateway index | Write at initialization | Read configuration |
-| `stats` | Seven packet-outcome counters | Read for Prometheus scrapes | Atomic counter increments |
+| `svc_front4` / `svc_front6` | Service frontend whitelist | Reconcile from installed Services | Match IP, protocol and port |
+| `flow_cache4` / `flow_cache6` | Directional output ifindex and next hop | Created with the programs | Lookup and fill on FIB resolution |
+| `stats` | Nine packet-outcome counters | Read for Prometheus scrapes | Atomic counter increments |
 
 These maps live in the kernel. The Go client accesses them through file descriptors and
 `BPF_MAP_*` syscalls; eBPF accesses them through `bpf_map_lookup_elem` and map references
 bound when the program is loaded. C and Go key/value layouts must agree on sizes,
-padding, and byte order. Each route map currently supports 1024 CIDR entries.
+padding, and byte order. Each CIDR map supports 1024 entries with a one-byte membership value.
 
 For example, a Node event writes:
 
 ```text
-pod_routes: 10.20.0.0/24 -> 192.168.1.12
+pod_routes: 10.20.0.0/24 -> 1
 
 Packet destination 10.20.0.8
-    -> longest-prefix match selects Node 192.168.1.12
-    -> kernel route lookup selects output interface and actual next hop
+    -> longest-prefix match confirms acceleration eligibility
+    -> kernel route lookup for 10.20.0.8 selects output interface and next hop
     -> kernel neighbor output resolves Ethernet addresses and sends the packet
 ```
 
-The Pod-CIDR map is routing/classification state, not a flow cache or MAC cache.
+The Pod-CIDR map records acceleration eligibility. Kernel routes supply next hops.
 Normal kernel routes and BPF maps are updated separately, so partial failure and
 convergence must be handled explicitly.
 
@@ -144,11 +148,11 @@ The framework separates three questions:
 
 | Question | Owner |
 | --- | --- |
-| Which Node hosts this remote Pod CIDR? | Antrea route controller and BPF route maps |
-| Which interface and next hop reach that address? | Kernel route lookup |
+| Which remote Pod CIDRs are eligible for acceleration? | Antrea route controller and BPF CIDR maps |
+| Which interface and next hop reach the destination Pod? | Kernel route lookup |
 | What are the Ethernet addresses, and is the neighbor still reachable? | Kernel neighbor output |
 
-`bpf_fib_lookup` uses `DIRECT | SKIP_NEIGH`: select the route without resolving MACs.
+`bpf_fib_lookup` uses `SKIP_NEIGH` to select the route without resolving MACs.
 `bpf_redirect_neigh` then uses the selected next hop through the kernel ARP/NDP subsystem.
 Missing neighbors can be resolved and packets queued; stale mappings can be revalidated
 as traffic uses them. This reuses neighbor output without re-entering the full host
@@ -191,8 +195,9 @@ a universal win over nftables: streaming is lower in both families, while reques
 was reported as broadly comparable. These results support further evaluation, not replacing
 the existing acceleration option by default.
 
-The earlier flow-cache experiment did not demonstrate enough benefit to justify its state
-and invalidation complexity, so the current design performs routing decisions per packet.
+The earlier flow-cache experiment was removed after limited measured benefit. The Service
+extension revisits caching to retain ingress interface affinity. Its performance needs
+fresh measurements against the results above.
 
 ### Evidence boundaries
 
@@ -212,8 +217,8 @@ reverse NAT while preserving a directly routed remote Pod source. These remain e
 scope limitations; this framework does not add connection tracking to accommodate them.
 
 Accelerated packets bypass host netfilter forwarding hooks. Deployments relying on those
-hooks need an explicit compatibility decision. The current `DIRECT` lookup also bypasses
-policy-rule routing; general policy-routing/VRF support is not established.
+hooks need an explicit compatibility decision. General policy-routing/VRF compatibility
+requires validation of the accelerated path and its route-cache keys.
 
 Unsupported protocols and formats, route misses, exhausted TTL/Hop Limit, and packets
 requiring kernel MTU handling normally return `TC_ACT_OK` to continue through the original
@@ -222,7 +227,7 @@ are used when needed. This is a fallback mechanism, not a guarantee of delivery;
 and later neighbor-output failures can still drop packets.
 
 Initialization failure is logged and the Agent continues without the acceleration client.
-Prometheus exports `antrea_agent_ebpf_packets_total` with seven outcomes. Redirect counters
+Prometheus exports `antrea_agent_ebpf_packets_total` with nine outcomes. Redirect counters
 record attempts, not confirmed peer delivery.
 
 Two concrete lifecycle issues remain to be addressed:

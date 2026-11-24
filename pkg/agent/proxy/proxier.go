@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -38,6 +39,7 @@ import (
 	utilnet "k8s.io/utils/net"
 
 	agentconfig "antrea.io/antrea/v2/pkg/agent/config"
+	"antrea.io/antrea/v2/pkg/agent/ebpf"
 	"antrea.io/antrea/v2/pkg/agent/nodeip"
 	"antrea.io/antrea/v2/pkg/agent/openflow"
 	"antrea.io/antrea/v2/pkg/agent/proxy/metrics"
@@ -72,6 +74,8 @@ const (
 type Proxier interface {
 	k8sproxy.Provider
 	ProxyQuerier
+	// SetServicePublisher configures optional Service frontend publication before the proxier starts.
+	SetServicePublisher(ServicePublisher)
 }
 
 // ProxyQuerier is the query interface for retrieving information from the Proxy.
@@ -110,7 +114,9 @@ type proxier struct {
 	// serviceMap stores services we expect to be installed.
 	serviceMap k8sproxy.ServicePortMap
 	// serviceInstalledMap stores services we actually installed.
-	serviceInstalledMap k8sproxy.ServicePortMap
+	serviceInstalledMap        k8sproxy.ServicePortMap
+	servicePublisher           ServicePublisher
+	serviceFrontendsAdvertised []ebpf.ServiceFrontend
 	// endpointsMap stores endpoints we expect to be installed.
 	endpointsMap k8sproxy.EndpointsMap
 	// endpointsInstalledMap stores endpoints we actually installed.
@@ -186,11 +192,12 @@ func (p *proxier) isInitialized() bool {
 // already logged by the step that hit it, and a failed Service stays in serviceInstalledMap so it is
 // retried on the next sync; the returned flag lets syncProxyRules ask the runner to retry soon rather than
 // waiting for the next event or the maxInterval resync.
-func (p *proxier) removeStaleServices() bool {
+func (p *proxier) removeStaleServices(failedServices map[k8sproxy.ServicePortName]struct{}) bool {
 	removalSuccess := true
 	for svcPortName, svcPort := range p.serviceInstalledMap {
 		if !p.removeStaleService(svcPortName, svcPort) {
 			removalSuccess = false
+			failedServices[svcPortName] = struct{}{}
 		}
 	}
 	return removalSuccess
@@ -724,11 +731,12 @@ func (p *proxier) uninstallLoadBalancerService(svcInfoStr string, loadBalancerIP
 // installServices installs/updates the data path for all Services. It returns false if any Service could
 // not be fully installed. The details of each failure are already logged by the step that hit it; the
 // returned flag is only a signal for syncProxyRules to ask the runner to retry soon.
-func (p *proxier) installServices() bool {
+func (p *proxier) installServices(failedServices map[k8sproxy.ServicePortName]struct{}) bool {
 	installSuccess := true
 	for svcPortName, svcPort := range p.serviceMap {
 		if !p.installService(svcPortName, svcPort) {
 			installSuccess = false
+			failedServices[svcPortName] = struct{}{}
 		}
 	}
 	return installSuccess
@@ -1072,8 +1080,9 @@ func (p *proxier) syncProxyRules() error {
 	// the end of syncProxyRules so the runner retries sooner (retryInterval), instead of leaving the
 	// affected Services stale until the next Service/Endpoint event or the maxInterval resync. Both are
 	// always run; a failure in one must not skip the other.
-	removalSuccess := p.removeStaleServices()
-	installSuccess := p.installServices()
+	failedServices := make(map[k8sproxy.ServicePortName]struct{})
+	removalSuccess := p.removeStaleServices(failedServices)
+	installSuccess := p.installServices(failedServices)
 	syncSuccess := removalSuccess && installSuccess
 
 	if p.healthzServer != nil {
@@ -1106,15 +1115,29 @@ func (p *proxier) syncProxyRules() error {
 	// succeeding would let a single persistently-failing Service block agent startup indefinitely. Any
 	// Service that failed here is retried by the runner via the error returned below.
 	p.syncedOnceMutex.Lock()
-	defer p.syncedOnceMutex.Unlock()
 	p.syncedOnce = true
+	p.syncedOnceMutex.Unlock()
 
+	var syncErr error
 	if !syncSuccess {
 		// The specific failures were already logged by removeStaleServices/installServices; this only
 		// triggers the retry.
-		return fmt.Errorf("one or more Services could not be fully synced")
+		syncErr = fmt.Errorf("one or more Services could not be fully synced")
 	}
-	return nil
+	if p.servicePublisher != nil {
+		frontends := p.serviceFrontends(failedServices)
+		if !syncSuccess {
+			// Withdraw obsolete or partially uninstalled frontends, but never advertise new ones
+			// until every Service has synced successfully.
+			frontends = intersectServiceFrontends(frontends, p.serviceFrontendsAdvertised)
+		}
+		if err := p.servicePublisher.SyncServices(p.ipFamily, frontends); err != nil {
+			syncErr = errors.Join(syncErr, fmt.Errorf("publish Service frontends: %w", err))
+		} else {
+			p.serviceFrontendsAdvertised = frontends
+		}
+	}
+	return syncErr
 }
 
 func (p *proxier) SyncLoop() {

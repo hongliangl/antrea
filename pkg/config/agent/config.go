@@ -221,6 +221,8 @@ type AgentConfig struct {
 	// HostNetworkAcceleration configures acceleration of Pod-to-Pod traffic in the Node's host network using nftables
 	// flowtable when traffic mode is hybrid or noEncap.
 	HostNetworkAcceleration HostNetworkAccelerationConfig `yaml:"hostNetworkAcceleration,omitempty"`
+	// EBPFHostDataPath configures interfaces for the EBPFHostDataPath feature gate.
+	EBPFHostDataPath EBPFHostDataPathConfig `yaml:"ebpfHostDataPath,omitempty"`
 	// HostNetworkMode determines how antrea-agent implements netfilter rules required by Antrea functionalities and
 	// features in the Node's host network. The default value is "iptables". If "nftables" is specified, the
 	// NFTablesHostNetworkMode feature gate must be enabled; otherwise, this option has no effect. If the above condition
@@ -228,6 +230,13 @@ type AgentConfig struct {
 	// nftables support is limited to the following features:
 	//   - AntreaProxy (proxyAll)
 	HostNetworkMode string `yaml:"hostNetworkMode,omitempty"`
+}
+
+// EBPFHostDataPathConfig configures eBPF host forwarding attachments.
+type EBPFHostDataPathConfig struct {
+	// Interfaces lists additional host interfaces receiving external Service traffic.
+	// The transport interface is always included. Changes require an Agent restart.
+	Interfaces []string `yaml:"interfaces,omitempty"`
 }
 
 type AntreaProxyConfig struct {

@@ -18,6 +18,7 @@ package ebpf
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	agentconfig "antrea.io/antrea/v2/pkg/agent/config"
@@ -54,6 +56,8 @@ const (
 	statPass
 	statTTLExpired
 	statTooBig
+	statServiceRequests
+	statServiceReplies
 	statCount
 )
 
@@ -64,10 +68,12 @@ const (
 )
 
 const (
-	mapPodRoutes  = "pod_routes"
-	mapPodRoutes6 = "pod_routes6"
-	mapNodeConfig = "node_config"
-	mapStats      = "stats"
+	mapPodRoutes     = "pod_routes"
+	mapPodRoutes6    = "pod_routes6"
+	mapNodeConfig    = "node_config"
+	mapStats         = "stats"
+	mapServiceFront4 = "svc_front4"
+	mapServiceFront6 = "svc_front6"
 )
 
 // syncInterval controls program attachment checks.
@@ -89,11 +95,12 @@ type ipConfig6 struct {
 
 // nodeConfig matches struct node_config.
 type nodeConfig struct {
-	transportMTU   uint32
 	gatewayMTU     uint32
 	gatewayIfIndex uint32
 	ipv4           ipConfig4
 	ipv6           ipConfig6
+	gatewayMAC     [6]byte
+	padding        [2]byte
 }
 
 // storedInterfaceState records the initial attachment target.
@@ -104,10 +111,20 @@ type storedInterfaceState struct {
 	ifIndex int
 }
 
+// attachmentKey distinguishes attachments of the same program on different interfaces.
+type attachmentKey struct {
+	program string
+	ifIndex int
+}
+
 // client owns the maps, programs and interface attachments.
 type client struct {
 	// networkConfig supplies the traffic mode checked during initialization.
 	networkConfig *agentconfig.NetworkConfig
+	// interfaceNames are the additional host ingress targets resolved during initialization.
+	interfaceNames []string
+	// installedServices tracks only successful map changes, independently for each IP family.
+	installedServices map[corev1.IPFamily]map[string]struct{}
 	// mutex protects kernel resources and runtime state during reconciliation, route updates, Stats and Close.
 	mutex sync.Mutex
 	// mapFDs holds open BPF map descriptors by map name.
@@ -115,30 +132,34 @@ type client struct {
 	// programFDs holds loaded BPF program descriptors by program name.
 	programFDs map[string]int
 	// attachments owns each program's hook attachment; an entry is nil between detach and successful reattach.
-	attachments map[string]*bpf.Attachment
-	// interfaceStates stores initial attachment targets and their availability by program name.
-	interfaceStates map[string]*storedInterfaceState
+	attachments map[attachmentKey]*bpf.Attachment
+	// interfaceStates stores initial attachment targets and their availability by program and interface index.
+	interfaceStates map[attachmentKey]*storedInterfaceState
 	// initialized is true while maps and programs are ready for use.
 	initialized bool
 }
 
 var _ Interface = (*client)(nil)
 
-// NewClient prepares the eBPF client. Initialize creates its kernel resources.
-func NewClient(networkConfig *agentconfig.NetworkConfig) Interface {
+// NewClient prepares the eBPF client. Initialize creates its kernel resources and resolves the host
+// ingress interfaceNames. The transport interface is always included, and duplicates are ignored.
+func NewClient(networkConfig *agentconfig.NetworkConfig, interfaceNames ...string) Interface {
 	return &client{
-		networkConfig:   networkConfig,
-		mapFDs:          make(map[string]int),
-		programFDs:      make(map[string]int),
-		attachments:     make(map[string]*bpf.Attachment),
-		interfaceStates: make(map[string]*storedInterfaceState),
+		networkConfig:     networkConfig,
+		interfaceNames:    append([]string(nil), interfaceNames...),
+		installedServices: make(map[corev1.IPFamily]map[string]struct{}),
+		mapFDs:            make(map[string]int),
+		programFDs:        make(map[string]int),
+		attachments:       make(map[attachmentKey]*bpf.Attachment),
+		interfaceStates:   make(map[attachmentKey]*storedInterfaceState),
 	}
 }
 
 func (c *client) Initialize(agentNodeConfig *agentconfig.NodeConfig) error {
-	if c.networkConfig.TrafficEncapMode != agentconfig.TrafficEncapModeNoEncap &&
+	if c.networkConfig.TrafficEncapMode != agentconfig.TrafficEncapModeEncap &&
+		c.networkConfig.TrafficEncapMode != agentconfig.TrafficEncapModeNoEncap &&
 		c.networkConfig.TrafficEncapMode != agentconfig.TrafficEncapModeHybrid {
-		return fmt.Errorf("the eBPF host datapath supports noEncap and hybrid modes, got %s",
+		return fmt.Errorf("the eBPF host datapath supports encap, noEncap and hybrid modes, got %s",
 			c.networkConfig.TrafficEncapMode)
 	}
 	// The BPF programs classify a transport IP inside the Pod CIDR as a local Pod.
@@ -165,6 +186,15 @@ func (c *client) Initialize(agentNodeConfig *agentconfig.NodeConfig) error {
 		return fmt.Errorf("error getting the gateway interface %s: %w", agentNodeConfig.GatewayConfig.Name, err)
 	}
 
+	hostInterfaces, err := resolveHostInterfaces(transport, gateway, c.interfaceNames, net.InterfaceByName)
+	if err != nil {
+		return err
+	}
+	mac, err := gatewayMAC(agentNodeConfig.GatewayConfig.MAC, gateway.HardwareAddr)
+	if err != nil {
+		return err
+	}
+
 	// A kernel older than 5.11 accounts the memory of the maps against the locked memory limit rather
 	// than against the cgroup of the process, and the default limit is far below what they need.
 	if err = unix.Setrlimit(unix.RLIMIT_MEMLOCK, &unix.Rlimit{Cur: unix.RLIM_INFINITY, Max: unix.RLIM_INFINITY}); err != nil {
@@ -172,9 +202,9 @@ func (c *client) Initialize(agentNodeConfig *agentconfig.NodeConfig) error {
 	}
 
 	config := nodeConfig{
-		transportMTU:   uint32(transport.MTU),
 		gatewayMTU:     uint32(gateway.MTU),
 		gatewayIfIndex: uint32(gateway.Index),
+		gatewayMAC:     mac,
 	}
 	if agentNodeConfig.PodIPv4CIDR != nil {
 		ones, _ := agentNodeConfig.PodIPv4CIDR.Mask.Size()
@@ -189,10 +219,12 @@ func (c *client) Initialize(agentNodeConfig *agentconfig.NodeConfig) error {
 		copy(config.ipv6.gatewayIP[:], networkOrder(agentNodeConfig.GatewayConfig.IPv6))
 	}
 
-	if err = c.load(config, transport, gateway); err != nil {
+	if err = c.load(config, gateway, hostInterfaces); err != nil {
 		// Leave nothing half attached behind: what was done so far is undone, and the Node keeps
 		// forwarding through the host stack.
-		c.cleanup()
+		if cleanupErr := c.cleanup(); cleanupErr != nil {
+			klog.ErrorS(cleanupErr, "Failed to clean up eBPF resources after initialization failure")
+		}
 		return err
 	}
 	c.initialized = true
@@ -248,7 +280,8 @@ func (c *client) syncProgram(stored *storedInterfaceState) error {
 		return fmt.Errorf("interface %s index changed from %d to %d", stored.name, stored.ifIndex, link.Attrs().Index)
 	}
 
-	if old := c.attachments[stored.program]; old != nil {
+	key := attachmentKey{program: stored.program, ifIndex: stored.ifIndex}
+	if old := c.attachments[key]; old != nil {
 		attached, err := old.Attached()
 		if err != nil {
 			return err
@@ -259,20 +292,20 @@ func (c *client) syncProgram(stored *storedInterfaceState) error {
 		if err := old.Detach(); err != nil {
 			return err
 		}
-		c.attachments[stored.program] = nil
+		c.attachments[key] = nil
 	}
 
 	attached, err := bpf.Attach(c.programFDs[stored.program], stored.ifIndex, true, stored.program)
 	if err != nil {
 		return err
 	}
-	c.attachments[stored.program] = attached
+	c.attachments[key] = attached
 	klog.InfoS("Restored eBPF program", "interface", stored.name, "program", stored.program)
 
 	return nil
 }
 
-func (c *client) load(config nodeConfig, transport, gateway *net.Interface) error {
+func (c *client) load(config nodeConfig, gateway *net.Interface, hostInterfaces []*net.Interface) error {
 	for _, def := range objects.Maps {
 		fd, err := bpf.CreateMap(bpf.MapSpec{
 			Name:       def.Name,
@@ -305,27 +338,20 @@ func (c *client) load(config nodeConfig, transport, gateway *net.Interface) erro
 		c.programFDs[def.Name] = fd
 	}
 
-	// hostdp_fwd goes on the gateway ingress, where a local Pod's packet enters the host from OVS before
-	// the stack routes it; hostdp_return goes on the transport ingress, where the packets coming back
-	// from remote Pods arrive.
-	for _, stored := range []*storedInterfaceState{
-		{
-			program: programForward,
-			name:    gateway.Name,
-			ifIndex: gateway.Index,
-		},
-		{
-			program: programReturn,
-			name:    transport.Name,
-			ifIndex: transport.Index,
-		},
-	} {
+	// The gateway handles Pod requests. Every configured host ingress handles return traffic
+	// and Service requests, using the same loaded hostdp_return program.
+	targets := []*storedInterfaceState{{program: programForward, name: gateway.Name, ifIndex: gateway.Index}}
+	for _, iface := range hostInterfaces {
+		targets = append(targets, &storedInterfaceState{program: programReturn, name: iface.Name, ifIndex: iface.Index})
+	}
+	for _, stored := range targets {
+		key := attachmentKey{program: stored.program, ifIndex: stored.ifIndex}
 		attached, err := bpf.Attach(c.programFDs[stored.program], stored.ifIndex, true, stored.program)
 		if err != nil {
 			return err
 		}
-		c.attachments[stored.program] = attached
-		c.interfaceStates[stored.program] = stored
+		c.attachments[key] = attached
+		c.interfaceStates[key] = stored
 	}
 
 	return nil
@@ -375,7 +401,7 @@ func (c *client) writeNodeConfig(config nodeConfig) error {
 	return nil
 }
 
-func (c *client) AddPodRoute(podCIDR *net.IPNet, nextHop net.IP) error {
+func (c *client) AddPodRoute(podCIDR *net.IPNet) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	if !c.initialized {
@@ -384,13 +410,13 @@ func (c *client) AddPodRoute(podCIDR *net.IPNet, nextHop net.IP) error {
 
 	mapName := getMapPodRouteName(podCIDR)
 	key := routeKeyOf(podCIDR)
-	value := networkOrder(nextHop)
+	value := uint8(1)
 	err := bpf.UpdateMapElement(c.mapFDs[mapName],
 		unsafe.Pointer(&key[0]),
-		unsafe.Pointer(&value[0]),
+		unsafe.Pointer(&value),
 		0)
 	if err != nil {
-		return fmt.Errorf("adding the route to %s via %s: %w", podCIDR, nextHop, err)
+		return fmt.Errorf("adding the remote Pod CIDR %s: %w", podCIDR, err)
 	}
 
 	return nil
@@ -428,13 +454,15 @@ func (c *client) Stats() (Stats, error) {
 		}
 	}
 	return Stats{
-		Forwarded:     values[statForward],
-		ForwardMisses: values[statForwardMiss],
-		Returned:      values[statReturn],
-		ReturnMisses:  values[statReturnMiss],
-		Passed:        values[statPass],
-		TTLExpired:    values[statTTLExpired],
-		TooBig:        values[statTooBig],
+		Forwarded:       values[statForward],
+		ForwardMisses:   values[statForwardMiss],
+		Returned:        values[statReturn],
+		ReturnMisses:    values[statReturnMiss],
+		Passed:          values[statPass],
+		TTLExpired:      values[statTTLExpired],
+		TooBig:          values[statTooBig],
+		ServiceRequests: values[statServiceRequests],
+		ServiceReplies:  values[statServiceReplies],
 	}, nil
 }
 
@@ -460,6 +488,7 @@ func (c *client) cleanup() error {
 		delete(c.attachments, name)
 	}
 	clear(c.interfaceStates)
+	clear(c.installedServices)
 	for name, fd := range c.programFDs {
 		record(unix.Close(fd))
 		delete(c.programFDs, name)
@@ -495,4 +524,146 @@ func getMapPodRouteName(podCIDR *net.IPNet) string {
 		return mapPodRoutes
 	}
 	return mapPodRoutes6
+}
+
+// resolveHostInterfaces freezes the host ingress targets at startup, including the transport interface.
+func resolveHostInterfaces(transport, gateway *net.Interface, names []string,
+	lookup func(string) (*net.Interface, error)) ([]*net.Interface, error) {
+	var interfaces []*net.Interface
+	seen := make(map[int]struct{})
+	add := func(iface *net.Interface) error {
+		if iface.Index == gateway.Index {
+			return fmt.Errorf("interface %s cannot be both the gateway and a host ingress interface", iface.Name)
+		}
+		if iface.Index <= 0 || iface.Flags&net.FlagLoopback != 0 {
+			return fmt.Errorf("interface %s is not a valid host ingress interface", iface.Name)
+		}
+		if _, exists := seen[iface.Index]; !exists {
+			seen[iface.Index] = struct{}{}
+			interfaces = append(interfaces, iface)
+		}
+		return nil
+	}
+	if err := add(transport); err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		iface, err := lookup(name)
+		if err != nil {
+			return nil, fmt.Errorf("error getting the host interface %s: %w", name, err)
+		}
+		if err := add(iface); err != nil {
+			return nil, err
+		}
+	}
+	return interfaces, nil
+}
+
+// gatewayMAC prefers the configured gateway MAC, falling back only when it is absent.
+func gatewayMAC(configured, hardware net.HardwareAddr) ([6]byte, error) {
+	var mac [6]byte
+	if len(configured) == 0 {
+		configured = hardware
+	}
+	if len(configured) != len(mac) {
+		return mac, fmt.Errorf("gateway MAC must contain 6 bytes, got %d", len(configured))
+	}
+	copy(mac[:], configured)
+	return mac, nil
+}
+
+// serviceFrontendKey encodes the address, network-order port, protocol and zero padding.
+func serviceFrontendKey(family corev1.IPFamily, frontend ServiceFrontend) ([]byte, error) {
+	var addr net.IP
+	switch family {
+	case corev1.IPv4Protocol:
+		addr = frontend.IP.To4()
+	case corev1.IPv6Protocol:
+		if frontend.IP.To4() == nil {
+			addr = frontend.IP.To16()
+		}
+	default:
+		return nil, fmt.Errorf("unsupported Service IP family %q", family)
+	}
+	if addr == nil {
+		return nil, fmt.Errorf("Service frontend address %s does not match family %s", frontend.IP, family)
+	}
+	key := make([]byte, len(addr)+4)
+	copy(key, addr)
+	binary.BigEndian.PutUint16(key[len(addr):], frontend.Port)
+	key[len(addr)+2] = frontend.Protocol
+	return key, nil
+}
+
+func (c *client) SyncServices(ipFamily corev1.IPFamily, frontends []ServiceFrontend) error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if !c.initialized {
+		return nil
+	}
+	var mapName string
+	switch ipFamily {
+	case corev1.IPv4Protocol:
+		mapName = mapServiceFront4
+	case corev1.IPv6Protocol:
+		mapName = mapServiceFront6
+	default:
+		return fmt.Errorf("unsupported Service IP family %q", ipFamily)
+	}
+	desired := make(map[string]struct{}, len(frontends))
+	// Validate the complete snapshot before changing the published whitelist.
+	for _, frontend := range frontends {
+		key, err := serviceFrontendKey(ipFamily, frontend)
+		if err != nil {
+			return err
+		}
+		desired[string(key)] = struct{}{}
+	}
+	fd, exists := c.mapFDs[mapName]
+	if !exists {
+		return fmt.Errorf("Service frontend map %s is not available", mapName)
+	}
+	if c.installedServices == nil {
+		c.installedServices = make(map[corev1.IPFamily]map[string]struct{})
+	}
+	installed := c.installedServices[ipFamily]
+	if installed == nil {
+		installed = make(map[string]struct{})
+		c.installedServices[ipFamily] = installed
+	}
+	return syncServiceKeys(installed, desired, func(key []byte) error {
+		value := uint8(1)
+		return bpf.UpdateMapElement(fd, unsafe.Pointer(&key[0]), unsafe.Pointer(&value), 0)
+	}, func(key []byte) error {
+		return bpf.DeleteMapElement(fd, unsafe.Pointer(&key[0]))
+	})
+}
+
+// syncServiceKeys records each successful syscall immediately so a retry starts from the actual map state.
+func syncServiceKeys(installed, desired map[string]struct{}, update, remove func([]byte) error) error {
+	var errs []error
+	for key := range installed {
+		if _, keep := desired[key]; keep {
+			continue
+		}
+		if err := remove([]byte(key)); err != nil && !errors.Is(err, unix.ENOENT) {
+			errs = append(errs, fmt.Errorf("deleting Service frontend %x: %w", key, err))
+			continue
+		}
+		delete(installed, key)
+	}
+	// Do not publish new entries while an obsolete entry could not be removed.
+	if len(errs) != 0 {
+		return errors.Join(errs...)
+	}
+	for key := range desired {
+		if _, exists := installed[key]; exists {
+			continue
+		}
+		if err := update([]byte(key)); err != nil {
+			return fmt.Errorf("adding Service frontend %x: %w", key, err)
+		}
+		installed[key] = struct{}{}
+	}
+	return nil
 }

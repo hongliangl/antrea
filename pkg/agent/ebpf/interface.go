@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ebpf forwards the traffic between the Pods of two Nodes with eBPF instead of the host network
-// stack, under the EBPFHostDataPath feature gate.
+// Package ebpf accelerates host forwarding for Pod and Service traffic under the EBPFHostDataPath gate.
 //
 // It accelerates cross-Node Pod traffic using direct routes in noEncap and hybrid modes. The Node route
 // controller adds only directly routed peers to the BPF route maps; tunneled traffic keeps its existing path.
-// Eligible packets are redirected between interfaces, bypassing host IP forwarding and netfilter. The
-// masquerade of the traffic leaving the cluster, Egress, Service handling and the Node network policies stay
-// where they are, in iptables and in the OVS pipeline.
+// Service frontend whitelists select external NodePort and LoadBalancer requests to redirect into OVS.
+// OVS performs Service NAT and policy processing. A shared forwarding cache stores output interfaces and
+// next hops, with FIB lookup on misses and expiration. Accelerated packets bypass host netfilter hooks.
 //
 // Kernel routes remain installed for unsupported packets and failed route lookups. The programs use
 // bpf_redirect_neigh for Ethernet addressing, neighbor resolution and revalidation through the kernel.
@@ -30,6 +29,8 @@ package ebpf
 
 import (
 	"net"
+
+	corev1 "k8s.io/api/core/v1"
 
 	agentconfig "antrea.io/antrea/v2/pkg/agent/config"
 )
@@ -47,10 +48,21 @@ type Stats struct {
 	// TTLExpired and TooBig count the packets left to the stack so that it reports them to their sender.
 	TTLExpired uint64
 	TooBig     uint64
+	// ServiceRequests and ServiceReplies count Service redirect requests and replies.
+	ServiceRequests uint64
+	ServiceReplies  uint64
 }
 
-// Interface is the eBPF host datapath as the rest of the Agent uses it. The Pod routes mirror what the route
-// client installs, and are set by the Node route controller from the same events.
+// ServiceFrontend identifies a Service address and transport port eligible for acceleration.
+// Protocol is the IP protocol number (for example, 6 for TCP or 17 for UDP).
+type ServiceFrontend struct {
+	IP       net.IP
+	Port     uint16
+	Protocol uint8
+}
+
+// Interface is the eBPF host datapath as the rest of the Agent uses it. Eligible remote Pod CIDRs are
+// set by the Node route controller alongside kernel routes.
 type Interface interface {
 	// Initialize creates the maps, loads the programs and attaches them to the Node interfaces.
 	// Call it once, before other methods are used concurrently.
@@ -59,11 +71,15 @@ type Interface interface {
 	// Interface or MTU changes require an Agent restart.
 	// It must be called after Initialize succeeds.
 	Run(stopCh <-chan struct{})
-	// AddPodRoute records that podCIDR is reachable through nextHop.
-	// Until the route is added, its traffic goes through the host stack.
-	AddPodRoute(podCIDR *net.IPNet, nextHop net.IP) error
-	// DeletePodRoute removes the route for podCIDR.
+	// AddPodRoute enables acceleration for a directly routed remote podCIDR.
+	// Until the CIDR is added, its traffic goes through the host stack.
+	AddPodRoute(podCIDR *net.IPNet) error
+	// DeletePodRoute disables acceleration for podCIDR.
 	DeletePodRoute(podCIDR *net.IPNet) error
+	// SyncServices replaces the frontend whitelist for one IP family. Obsolete entries are removed
+	// before new entries are inserted. Updates are not atomic; successful changes are retained on
+	// error, and callers must retry the complete snapshot. An empty snapshot clears the family.
+	SyncServices(ipFamily corev1.IPFamily, frontends []ServiceFrontend) error
 	// Stats reports the counters of the programs.
 	Stats() (Stats, error)
 	// Close detaches the programs and releases the maps.

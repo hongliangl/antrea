@@ -41,6 +41,8 @@ type ServiceInfo struct {
 	IsNested bool
 	// The load balancer mode specified in annotations.
 	LoadBalancerMode *config.LoadBalancerMode
+	// HasLoadBalancerSourceRanges preserves source-range restrictions before family filtering.
+	HasLoadBalancerSourceRanges bool
 }
 
 func getLoadBalancerMode(service *corev1.Service) *config.LoadBalancerMode {
@@ -60,6 +62,8 @@ func NewServiceInfo(port *corev1.ServicePort, service *corev1.Service, baseInfo 
 	info := &ServiceInfo{BaseServicePortInfo: baseInfo}
 	info.IsNested = mccommon.IsMulticlusterService(service)
 	info.LoadBalancerMode = getLoadBalancerMode(service)
+	info.HasLoadBalancerSourceRanges = len(service.Spec.LoadBalancerSourceRanges) > 0 ||
+		service.Annotations[corev1.AnnotationLoadBalancerSourceRangesKey] != ""
 	if utilnet.IsIPv6(baseInfo.ClusterIP()) {
 		info.OFProtocol = openflow.ProtocolTCPv6
 		switch port.Protocol {

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/component-base/metrics/testutil"
 
 	agentconfig "antrea.io/antrea/v2/pkg/agent/config"
@@ -33,12 +34,13 @@ type fakeEBPFClient struct {
 	statsErr error
 }
 
-func (f *fakeEBPFClient) Initialize(nodeConfig *agentconfig.NodeConfig) error  { return nil }
-func (f *fakeEBPFClient) Run(stopCh <-chan struct{})                           {}
-func (f *fakeEBPFClient) AddPodRoute(podCIDR *net.IPNet, nextHop net.IP) error { return nil }
-func (f *fakeEBPFClient) DeletePodRoute(podCIDR *net.IPNet) error              { return nil }
-func (f *fakeEBPFClient) Stats() (ebpf.Stats, error)                           { return f.stats, f.statsErr }
-func (f *fakeEBPFClient) Close() error                                         { return nil }
+func (f *fakeEBPFClient) Initialize(nodeConfig *agentconfig.NodeConfig) error        { return nil }
+func (f *fakeEBPFClient) Run(stopCh <-chan struct{})                                 {}
+func (f *fakeEBPFClient) AddPodRoute(podCIDR *net.IPNet) error                       { return nil }
+func (f *fakeEBPFClient) DeletePodRoute(podCIDR *net.IPNet) error                    { return nil }
+func (f *fakeEBPFClient) SyncServices(corev1.IPFamily, []ebpf.ServiceFrontend) error { return nil }
+func (f *fakeEBPFClient) Stats() (ebpf.Stats, error)                                 { return f.stats, f.statsErr }
+func (f *fakeEBPFClient) Close() error                                               { return nil }
 
 func TestEBPFCollector(t *testing.T) {
 	tests := []struct {
@@ -51,13 +53,15 @@ func TestEBPFCollector(t *testing.T) {
 			name: "forwarded traffic",
 			// Every field has a value of its own, so that a field exported under the wrong label fails.
 			stats: ebpf.Stats{
-				Forwarded:     1,
-				Returned:      2,
-				ForwardMisses: 3,
-				ReturnMisses:  4,
-				Passed:        5,
-				TTLExpired:    6,
-				TooBig:        7,
+				Forwarded:       1,
+				Returned:        2,
+				ForwardMisses:   3,
+				ReturnMisses:    4,
+				Passed:          5,
+				TTLExpired:      6,
+				TooBig:          7,
+				ServiceRequests: 8,
+				ServiceReplies:  9,
 			},
 			expectedOutput: `
 # HELP antrea_agent_ebpf_packets_total [ALPHA] Number of packets processed by Antrea eBPF programs, partitioned by result.
@@ -69,6 +73,8 @@ antrea_agent_ebpf_packets_total{result="host_dp_return_miss"} 4
 antrea_agent_ebpf_packets_total{result="host_dp_passed"} 5
 antrea_agent_ebpf_packets_total{result="host_dp_ttl_expired"} 6
 antrea_agent_ebpf_packets_total{result="host_dp_too_big"} 7
+antrea_agent_ebpf_packets_total{result="service_requests"} 8
+antrea_agent_ebpf_packets_total{result="service_replies"} 9
 `,
 		},
 		{

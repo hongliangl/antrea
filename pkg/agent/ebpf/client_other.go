@@ -20,11 +20,13 @@ import (
 	"fmt"
 	"net"
 
+	corev1 "k8s.io/api/core/v1"
+
 	agentconfig "antrea.io/antrea/v2/pkg/agent/config"
 )
 
 // NewClient prepares a client whose Initialize method reports that Linux is required.
-func NewClient(networkConfig *agentconfig.NetworkConfig) Interface {
+func NewClient(networkConfig *agentconfig.NetworkConfig, interfaceNames ...string) Interface {
 	return &client{}
 }
 
@@ -36,8 +38,12 @@ func (c *client) Initialize(nodeConfig *agentconfig.NodeConfig) error {
 	return fmt.Errorf("the eBPF host datapath is only supported on Linux")
 }
 
-func (c *client) Run(stopCh <-chan struct{})                           {}
-func (c *client) AddPodRoute(podCIDR *net.IPNet, nextHop net.IP) error { return nil }
-func (c *client) DeletePodRoute(podCIDR *net.IPNet) error              { return nil }
-func (c *client) Stats() (Stats, error)                                { return Stats{}, nil }
-func (c *client) Close() error                                         { return nil }
+func (c *client) Run(stopCh <-chan struct{})              {}
+func (c *client) AddPodRoute(podCIDR *net.IPNet) error    { return nil }
+func (c *client) DeletePodRoute(podCIDR *net.IPNet) error { return nil }
+func (c *client) Stats() (Stats, error)                   { return Stats{}, nil }
+func (c *client) Close() error                            { return nil }
+
+func (c *client) SyncServices(ipFamily corev1.IPFamily, frontends []ServiceFrontend) error {
+	return nil
+}

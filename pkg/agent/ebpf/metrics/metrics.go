@@ -41,6 +41,8 @@ const (
 	LabelEBPFHostDataPathPassed      = "host_dp_passed" // #nosec G101: Metric result label, not a credential.
 	LabelEBPFHostDataPathTTLExpired  = "host_dp_ttl_expired"
 	LabelEBPFHostDataPathTooBig      = "host_dp_too_big"
+	LabelEBPFServiceRequests         = "service_requests"
+	LabelEBPFServiceReplies          = "service_replies"
 )
 
 var (
@@ -86,6 +88,8 @@ func (c *ebpfCollector) CollectWithStability(ch chan<- metrics.Metric) {
 		{LabelEBPFHostDataPathPassed, stats.Passed},
 		{LabelEBPFHostDataPathTTLExpired, stats.TTLExpired},
 		{LabelEBPFHostDataPathTooBig, stats.TooBig},
+		{LabelEBPFServiceRequests, stats.ServiceRequests},
+		{LabelEBPFServiceReplies, stats.ServiceReplies},
 	} {
 		ch <- metrics.NewLazyConstMetric(ebpfPacketsDesc,
 			metrics.CounterValue,

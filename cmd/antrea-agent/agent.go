@@ -304,9 +304,10 @@ func run(o *Options) error {
 	var ebpfClient ebpf.Interface
 	if features.DefaultFeatureGate.Enabled(features.EBPFHostDataPath) &&
 		o.nodeType == config.K8sNode &&
-		(networkConfig.TrafficEncapMode == config.TrafficEncapModeNoEncap ||
+		(networkConfig.TrafficEncapMode == config.TrafficEncapModeEncap ||
+			networkConfig.TrafficEncapMode == config.TrafficEncapModeNoEncap ||
 			networkConfig.TrafficEncapMode == config.TrafficEncapModeHybrid) {
-		ebpfClient = ebpf.NewClient(networkConfig)
+		ebpfClient = ebpf.NewClient(networkConfig, o.config.EBPFHostDataPath.Interfaces...)
 	}
 
 	// podNetworkWait is used to wait and notify that preconditions for Pod network are ready.
@@ -534,6 +535,9 @@ func run(o *Options) error {
 			enableMulticlusterGW)
 		if err != nil {
 			return fmt.Errorf("error when creating proxyServer: %w", err)
+		}
+		if ebpfClient != nil && o.config.AntreaProxy.ProxyAll {
+			proxyServer.GetProxyProvider().SetServicePublisher(ebpfClient)
 		}
 		proxyServer.Initialize(ctx, serviceInformer, endpointSliceInformer)
 		proxyQuerier = proxyServer.GetProxyQuerier()

@@ -36,15 +36,15 @@
     </g>
     <g text-anchor="middle">
       <text x="685" y="204" font-size="17" font-weight="700">pod_routes / pod_routes6</text>
-      <text x="685" y="229" font-size="13" fill="#526379">Remote Pod CIDR → peer Node IP</text>
+      <text x="685" y="229" font-size="13" fill="#526379">Eligible remote Pod CIDRs</text>
       <text x="685" y="250" font-size="13" fill="#526379">LPM trie · 1024 entries per family</text>
       <text x="995" y="204" font-size="17" font-weight="700">node_config[0]</text>
       <text x="995" y="229" font-size="13" fill="#526379">Local CIDRs · gateway IPs</text>
       <text x="995" y="250" font-size="13" fill="#526379">MTUs · gateway index</text>
       <text x="841" y="384" font-size="18" font-weight="700">hostdp_fwd / hostdp_return</text>
       <text x="841" y="409" font-size="13" fill="#526379">Execute for packets at the attached TC ingress hooks</text>
-      <text x="685" y="533" font-size="17" font-weight="700">stats[0..6]</text>
-      <text x="685" y="554" font-size="13" fill="#526379">Seven shared atomic counters</text>
+      <text x="685" y="533" font-size="17" font-weight="700">stats[0..8]</text>
+      <text x="685" y="554" font-size="13" fill="#526379">Nine shared atomic counters</text>
     </g>
     <g fill="none" stroke="#2167c5" stroke-width="2" marker-end="url(#a)">
       <path d="M426 335 H480 V215 H546"/>

@@ -681,7 +681,7 @@ func (c *Controller) addNodeRoute(nodeName string, node *corev1.Node) error {
 			}
 			peerGatewayIPs.IPv6 = peerGatewayIP
 			if c.ebpfClient != nil && c.networkConfig.NeedsDirectRoutingToPeer(peerNodeIPs.IPv6, c.nodeConfig.NodeTransportIPv6Addr) {
-				if err := c.ebpfClient.AddPodRoute(peerPodCIDR, peerNodeIPs.IPv6); err != nil {
+				if err := c.ebpfClient.AddPodRoute(peerPodCIDR); err != nil {
 					return err
 				}
 			}
@@ -691,7 +691,7 @@ func (c *Controller) addNodeRoute(nodeName string, node *corev1.Node) error {
 			}
 			peerGatewayIPs.IPv4 = peerGatewayIP
 			if c.ebpfClient != nil && c.networkConfig.NeedsDirectRoutingToPeer(peerNodeIPs.IPv4, c.nodeConfig.NodeTransportIPv4Addr) {
-				if err := c.ebpfClient.AddPodRoute(peerPodCIDR, peerNodeIPs.IPv4); err != nil {
+				if err := c.ebpfClient.AddPodRoute(peerPodCIDR); err != nil {
 					return err
 				}
 			}
