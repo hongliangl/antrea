@@ -21,6 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -81,16 +85,18 @@ const syncInterval = 30 * time.Second
 
 // ipConfig4 matches struct ip_config4.
 type ipConfig4 struct {
-	prefixLen   uint32
-	localPodNet uint32
-	gatewayIP   uint32
+	prefixLen        uint32
+	localPodNet      uint32
+	gatewayIP        uint32
+	virtualServiceIP uint32
 }
 
 // ipConfig6 matches struct ip_config6.
 type ipConfig6 struct {
-	prefixLen   uint32
-	localPodNet [16]byte
-	gatewayIP   [16]byte
+	prefixLen        uint32
+	localPodNet      [16]byte
+	gatewayIP        [16]byte
+	virtualServiceIP [16]byte
 }
 
 // nodeConfig matches struct node_config.
@@ -211,12 +217,14 @@ func (c *client) Initialize(agentNodeConfig *agentconfig.NodeConfig) error {
 		config.ipv4.prefixLen = uint32(ones)
 		config.ipv4.localPodNet = binary.NativeEndian.Uint32(networkOrder(agentNodeConfig.PodIPv4CIDR.IP))
 		config.ipv4.gatewayIP = binary.NativeEndian.Uint32(networkOrder(agentNodeConfig.GatewayConfig.IPv4))
+		config.ipv4.virtualServiceIP = binary.NativeEndian.Uint32(networkOrder(agentconfig.VirtualServiceIPv4))
 	}
 	if agentNodeConfig.PodIPv6CIDR != nil {
 		ones, _ := agentNodeConfig.PodIPv6CIDR.Mask.Size()
 		config.ipv6.prefixLen = uint32(ones)
 		copy(config.ipv6.localPodNet[:], networkOrder(agentNodeConfig.PodIPv6CIDR.IP))
 		copy(config.ipv6.gatewayIP[:], networkOrder(agentNodeConfig.GatewayConfig.IPv6))
+		copy(config.ipv6.virtualServiceIP[:], networkOrder(agentconfig.VirtualServiceIPv6))
 	}
 
 	if err = c.load(config, gateway, hostInterfaces); err != nil {
@@ -446,12 +454,20 @@ func (c *client) Stats() (Stats, error) {
 	if !c.initialized {
 		return stats, nil
 	}
+	numCPUs := possibleCPUs()
+	perCPU := make([]uint64, numCPUs)
 	values := make([]uint64, statCount)
 	for slot := range values {
 		key := uint32(slot)
-		if err := bpf.LookupMapElement(c.mapFDs[mapStats], unsafe.Pointer(&key), unsafe.Pointer(&values[slot])); err != nil {
+		clear(perCPU)
+		if err := bpf.LookupMapElement(c.mapFDs[mapStats], unsafe.Pointer(&key), unsafe.Pointer(&perCPU[0])); err != nil {
 			return Stats{}, fmt.Errorf("reading counter %d: %w", slot, err)
 		}
+		var total uint64
+		for _, v := range perCPU {
+			total += v
+		}
+		values[slot] = total
 	}
 	return Stats{
 		Forwarded:       values[statForward],
@@ -464,6 +480,58 @@ func (c *client) Stats() (Stats, error) {
 		ServiceRequests: values[statServiceRequests],
 		ServiceReplies:  values[statServiceReplies],
 	}, nil
+}
+
+// possibleCPUs returns the number of possible CPUs expected by Linux per-CPU BPF map lookups.
+func possibleCPUs() int {
+	data, err := os.ReadFile("/sys/devices/system/cpu/possible")
+	if err == nil {
+		if n, parseErr := parsePossibleCPUs(string(data)); parseErr == nil && n > 0 {
+			return n
+		}
+	}
+	return runtime.NumCPU()
+}
+
+// parsePossibleCPUs parses Linux cpulist format (for example "0-15" or "0-3,8-11") and returns
+// maxCPU+1, which matches kernel num_possible_cpus() sizing for BPF_MAP_TYPE_PERCPU_ARRAY buffers.
+func parsePossibleCPUs(spec string) (int, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return 0, fmt.Errorf("empty CPU list")
+	}
+	maxID := -1
+	for _, part := range strings.Split(spec, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if loStr, hiStr, hasRange := strings.Cut(part, "-"); hasRange {
+			lo, err := strconv.Atoi(loStr)
+			if err != nil || lo < 0 {
+				return 0, fmt.Errorf("invalid CPU range %q", part)
+			}
+			hi, err := strconv.Atoi(hiStr)
+			if err != nil || hi < lo {
+				return 0, fmt.Errorf("invalid CPU range %q", part)
+			}
+			if hi > maxID {
+				maxID = hi
+			}
+		} else {
+			id, err := strconv.Atoi(part)
+			if err != nil || id < 0 {
+				return 0, fmt.Errorf("invalid CPU ID %q", part)
+			}
+			if id > maxID {
+				maxID = id
+			}
+		}
+	}
+	if maxID < 0 {
+		return 0, fmt.Errorf("no CPUs in %q", spec)
+	}
+	return maxID + 1, nil
 }
 
 func (c *client) Close() error {

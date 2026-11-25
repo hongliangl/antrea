@@ -52,19 +52,21 @@ func TestDatapathObjects(t *testing.T) {
 	assert.EqualValues(t, unsafe.Sizeof(nodeConfig{}), byName[mapNodeConfig].ValueSize,
 		"nodeConfig and struct node_config have drifted apart")
 	// Keep the Go layout in sync with struct node_config and its nested IP configuration structures.
-	assert.EqualValues(t, 12, unsafe.Sizeof(ipConfig4{}))
-	assert.EqualValues(t, 36, unsafe.Sizeof(ipConfig6{}))
+	assert.EqualValues(t, 16, unsafe.Sizeof(ipConfig4{}))
+	assert.EqualValues(t, 52, unsafe.Sizeof(ipConfig6{}))
 	assert.EqualValues(t, 0, unsafe.Offsetof(nodeConfig{}.gatewayMTU))
 	assert.EqualValues(t, 4, unsafe.Offsetof(nodeConfig{}.gatewayIfIndex))
 	assert.EqualValues(t, 8, unsafe.Offsetof(nodeConfig{}.ipv4))
-	assert.EqualValues(t, 20, unsafe.Offsetof(nodeConfig{}.ipv6))
-	assert.EqualValues(t, 56, unsafe.Offsetof(nodeConfig{}.gatewayMAC))
-	assert.EqualValues(t, 62, unsafe.Offsetof(nodeConfig{}.padding))
-	assert.EqualValues(t, 64, unsafe.Sizeof(nodeConfig{}))
+	assert.EqualValues(t, 24, unsafe.Offsetof(nodeConfig{}.ipv6))
+	assert.EqualValues(t, 76, unsafe.Offsetof(nodeConfig{}.gatewayMAC))
+	assert.EqualValues(t, 82, unsafe.Offsetof(nodeConfig{}.padding))
+	assert.EqualValues(t, 84, unsafe.Sizeof(nodeConfig{}))
 	assert.EqualValues(t, 4, unsafe.Offsetof(ipConfig4{}.localPodNet))
 	assert.EqualValues(t, 8, unsafe.Offsetof(ipConfig4{}.gatewayIP))
+	assert.EqualValues(t, 12, unsafe.Offsetof(ipConfig4{}.virtualServiceIP))
 	assert.EqualValues(t, 4, unsafe.Offsetof(ipConfig6{}.localPodNet))
 	assert.EqualValues(t, 20, unsafe.Offsetof(ipConfig6{}.gatewayIP))
+	assert.EqualValues(t, 36, unsafe.Offsetof(ipConfig6{}.virtualServiceIP))
 	for _, name := range []string{mapServiceFront4, mapServiceFront6} {
 		require.Contains(t, byName, name)
 		assert.EqualValues(t, unix.BPF_MAP_TYPE_HASH, byName[name].Type)
@@ -77,6 +79,18 @@ func TestDatapathObjects(t *testing.T) {
 	assert.EqualValues(t, 8, statServiceReplies)
 	assert.EqualValues(t, 9, statCount)
 	require.Contains(t, byName, mapStats)
+	assert.EqualValues(t, unix.BPF_MAP_TYPE_PERCPU_ARRAY, byName[mapStats].Type)
+	for _, name := range []string{"flow_cache4", "flow_cache6"} {
+		require.Contains(t, byName, name)
+		assert.EqualValues(t, unix.BPF_MAP_TYPE_LRU_HASH, byName[name].Type)
+		assert.EqualValues(t, unix.BPF_F_NO_COMMON_LRU, byName[name].Flags)
+	}
+	for _, name := range []string{"vsvc_nat4", "vsvc_nat6"} {
+		require.Contains(t, byName, name)
+		assert.EqualValues(t, unix.BPF_MAP_TYPE_LRU_HASH, byName[name].Type)
+		assert.EqualValues(t, 0, byName[name].Flags)
+		assert.EqualValues(t, 262144, byName[name].MaxEntries)
+	}
 	assert.EqualValues(t, statCount, byName[mapStats].MaxEntries,
 		"stats does not hold exactly the counters Stats reads")
 
@@ -489,4 +503,28 @@ func TestInitializeUnsupportedTrafficMode(t *testing.T) {
 	c := NewClient(&agentconfig.NetworkConfig{TrafficEncapMode: agentconfig.TrafficEncapModeNetworkPolicyOnly})
 	require.ErrorContains(t, c.Initialize(&agentconfig.NodeConfig{}), "supports encap, noEncap and hybrid modes")
 	require.NoError(t, c.Close())
+}
+
+func TestParsePossibleCPUs(t *testing.T) {
+	tests := []struct {
+		spec    string
+		want    int
+		wantErr bool
+	}{
+		{spec: "0", want: 1},
+		{spec: "0-15\n", want: 16},
+		{spec: "0-3,8-11", want: 12},
+		{spec: "", wantErr: true},
+		{spec: "5-2", wantErr: true},
+		{spec: "abc", wantErr: true},
+	}
+	for _, tt := range tests {
+		got, err := parsePossibleCPUs(tt.spec)
+		if tt.wantErr {
+			assert.Error(t, err, tt.spec)
+			continue
+		}
+		require.NoError(t, err, tt.spec)
+		assert.Equal(t, tt.want, got, tt.spec)
+	}
 }

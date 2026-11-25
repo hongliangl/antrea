@@ -1,8 +1,10 @@
 //go:build ignore
 
 // Accelerate whitelisted cross-Node Pod and external Service TCP/UDP traffic.
-// Host ingress steers Service requests into OVS and directly routed remote Pod traffic to local Pods.
-// Gateway ingress forwards eligible Pod traffic and Service replies using directional route caches.
+// Host ingress steers Service requests into OVS, restores OVS virtual Service SNAT replies for
+// directly routed remote backends, and delivers directly routed remote Pod traffic to local Pods.
+// Gateway ingress forwards eligible Pod traffic, remote-backend virtual Service SNAT traffic,
+// and Service replies using directional route caches.
 // Cache misses and expiration use the kernel FIB. OVS owns Service NAT; kernel neighbor output owns L2.
 // Packets returned with TC_ACT_OK continue through the normal host path.
 // Regenerate the embedded programs with make bpf-objects.
@@ -22,18 +24,31 @@
 
 #define IP_TTL_OFF         (ETH_HLEN + 8)  // IPv4 TTL offset from the Ethernet header start.
 #define IP_CHECK_OFF       (ETH_HLEN + 10) // IPv4 checksum offset from the Ethernet header start.
+#define IP_SADDR_OFF       (ETH_HLEN + 12) // IPv4 source address offset from the Ethernet header start.
+#define IP_DADDR_OFF       (ETH_HLEN + 16) // IPv4 destination address offset from the Ethernet header start.
 #define IPV6_HOP_LIMIT_OFF (ETH_HLEN + 7)  // IPv6 Hop Limit offset from the Ethernet header start.
-#define FLOW_CACHE_SIZE 65536
-#define FLOW_CACHE_TTL_NS (30ULL * 1000000000)
+#define IPV6_SADDR_OFF     (ETH_HLEN + 8)  // IPv6 source address offset from the Ethernet header start.
+#define IPV6_DADDR_OFF     (ETH_HLEN + 24) // IPv6 destination address offset from the Ethernet header start.
+
+#define TCP_CHECK_OFF4     (ETH_HLEN + sizeof(struct iphdr) + 16)
+#define UDP_CHECK_OFF4     (ETH_HLEN + sizeof(struct iphdr) + 6)
+#define TCP_CHECK_OFF6     (ETH_HLEN + sizeof(struct ipv6hdr) + 16)
+#define UDP_CHECK_OFF6     (ETH_HLEN + sizeof(struct ipv6hdr) + 6)
+
+#define FLOW_CACHE_SIZE    65536
+#define FLOW_CACHE_TTL_NS  (30ULL * 1000000000)
+#define VSVC_NAT_SIZE      262144
+#define VSVC_NAT_TTL_NS    (120ULL * 1000000000)
+#define VSVC_NAT_REFRESH_NS (60ULL * 1000000000)
 
 // stats indices shared with the Go client.
-#define STAT_FWD         0 // Redirect requested toward a peer Node.
-#define STAT_FWD_MISS    1 // Outbound lookup or packet rewrite failed.
-#define STAT_RETURN      2 // Redirect requested toward OVS through antrea-gw0.
-#define STAT_RETURN_MISS 3 // Inbound lookup or packet rewrite failed.
-#define STAT_PASS        4 // Packet is outside the acceleration scope.
-#define STAT_TTL_EXPIRED 5 // TTL/Hop Limit exhausted, or IPv4 TTL/checksum update failed.
-#define STAT_TOO_BIG     6 // Packet needs MTU handling by the host stack.
+#define STAT_FWD             0 // Redirect requested toward a peer Node.
+#define STAT_FWD_MISS        1 // Outbound lookup or packet rewrite failed.
+#define STAT_RETURN          2 // Redirect requested toward OVS through antrea-gw0.
+#define STAT_RETURN_MISS     3 // Inbound lookup or packet rewrite failed.
+#define STAT_PASS            4 // Packet is outside the acceleration scope.
+#define STAT_TTL_EXPIRED     5 // TTL/Hop Limit exhausted, or IPv4 TTL/checksum update failed.
+#define STAT_TOO_BIG         6 // Packet needs MTU handling by the host stack.
 #define STAT_SERVICE_REQUEST 7
 #define STAT_SERVICE_REPLY   8
 
@@ -47,7 +62,7 @@ enum forwarding_target {
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)BPF_FUNC_map_lookup_elem;
 static long (*bpf_map_update_elem)(void *map, const void *key, const void *value,
                                    __u64 flags) = (void *)BPF_FUNC_map_update_elem;
-static __u64 (*bpf_ktime_get_ns)(void) = (void *)BPF_FUNC_ktime_get_ns;
+static __u64 (*bpf_ktime_get_coarse_ns)(void) = (void *)BPF_FUNC_ktime_get_coarse_ns;
 static long (*bpf_redirect)(__u32 ifindex, __u64 flags) = (void *)BPF_FUNC_redirect;
 
 static long (*bpf_skb_store_bytes)(struct __sk_buff *skb,
@@ -63,6 +78,12 @@ static long (*bpf_l3_csum_replace)(struct __sk_buff *skb,
                                    __u64 from,
                                    __u64 to,
                                    __u64 size) = (void *)BPF_FUNC_l3_csum_replace;
+
+static long (*bpf_l4_csum_replace)(struct __sk_buff *skb,
+                                   __u32 offset,
+                                   __u64 from,
+                                   __u64 to,
+                                   __u64 flags) = (void *)BPF_FUNC_l4_csum_replace;
 
 static long (*bpf_redirect_neigh)(__u32 ifindex,
                                   struct bpf_redir_neigh *params,
@@ -111,12 +132,14 @@ struct ip_config4 {
 	__u32 prefixlen;
 	__u32 local_pod_net;
 	__u32 gateway_ip;
+	__u32 virtual_service_ip;
 };
 
 struct ip_config6 {
 	__u32 prefixlen;
 	__u32 local_pod_net[4];
 	__u32 gateway_ip[4];
+	__u32 virtual_service_ip[4];
 };
 
 struct node_config {
@@ -138,9 +161,10 @@ struct bpf_map_def node_config = {
 	.map_flags = 0,
 };
 
+// Per-CPU counters avoid cross-core cache-line bouncing on high-rate traffic.
 __attribute__((section(".bpf_maps"), used))
 struct bpf_map_def stats = {
-	.type = BPF_MAP_TYPE_ARRAY,
+	.type = BPF_MAP_TYPE_PERCPU_ARRAY,
 	.key_size = sizeof(__u32),
 	.value_size = sizeof(__u64),
 	.max_entries = 9,
@@ -227,12 +251,14 @@ struct flow_value6 {
 	__u64 expires_at_ns;
 };
 
+// BPF_F_NO_COMMON_LRU avoids global LRU lock contention across CPUs on cache misses.
 __attribute__((section(".bpf_maps"), used))
 struct bpf_map_def flow_cache4 = {
 	.type = BPF_MAP_TYPE_LRU_HASH,
 	.key_size = sizeof(struct flow_key4),
 	.value_size = sizeof(struct flow_value4),
 	.max_entries = FLOW_CACHE_SIZE,
+	.map_flags = BPF_F_NO_COMMON_LRU,
 };
 
 __attribute__((section(".bpf_maps"), used))
@@ -241,6 +267,44 @@ struct bpf_map_def flow_cache6 = {
 	.key_size = sizeof(struct flow_key6),
 	.value_size = sizeof(struct flow_value6),
 	.max_entries = FLOW_CACHE_SIZE,
+	.map_flags = BPF_F_NO_COMMON_LRU,
+};
+
+// Tracks remote-backend OVS virtual-IP SNAT flows rewritten to the local gateway IP so
+// return packets from the remote Pod bypass host masquerade and re-enter OVS directly.
+struct nat_key4 {
+	__be32 saddr;
+	__be32 daddr;
+	__be16 sport;
+	__be16 dport;
+	__u8 protocol;
+	__u8 padding[3];
+};
+
+struct nat_key6 {
+	struct in6_addr saddr;
+	struct in6_addr daddr;
+	__be16 sport;
+	__be16 dport;
+	__u8 protocol;
+	__u8 padding[3];
+};
+
+// Use a shared LRU pool so short-lived CRR bursts on one CPU cannot evict idle long-lived flows.
+__attribute__((section(".bpf_maps"), used))
+struct bpf_map_def vsvc_nat4 = {
+	.type = BPF_MAP_TYPE_LRU_HASH,
+	.key_size = sizeof(struct nat_key4),
+	.value_size = sizeof(__u64),
+	.max_entries = VSVC_NAT_SIZE,
+};
+
+__attribute__((section(".bpf_maps"), used))
+struct bpf_map_def vsvc_nat6 = {
+	.type = BPF_MAP_TYPE_LRU_HASH,
+	.key_size = sizeof(struct nat_key6),
+	.value_size = sizeof(__u64),
+	.max_entries = VSVC_NAT_SIZE,
 };
 
 // All helpers must be inlined: the client does not relocate BPF-to-BPF calls.
@@ -256,9 +320,20 @@ static inline void increment_stat(__u32 slot) {
 	if (v == 0) {
 		return;
 	}
+	(*v)++;
+}
 
-	// The shared counter can be updated by programs running on different CPUs.
-	__sync_fetch_and_add(v, 1);
+__attribute__((always_inline))
+static inline int ipv6_equal_words(const struct in6_addr *a, const __u32 b[4]) {
+	return a->s6_addr32[0] == b[0] &&
+	       a->s6_addr32[1] == b[1] &&
+	       a->s6_addr32[2] == b[2] &&
+	       a->s6_addr32[3] == b[3];
+}
+
+__attribute__((always_inline))
+static inline int ipv6_nonzero_words(const __u32 a[4]) {
+	return (a[0] | a[1] | a[2] | a[3]) != 0;
 }
 
 // Read only complete transport headers. Fragments remain on the normal host path.
@@ -293,7 +368,8 @@ static inline int flow_key4_of(struct __sk_buff *skb, const struct iphdr *ip,
 	key->saddr = ip->saddr;
 	key->daddr = ip->daddr;
 	key->protocol = ip->protocol;
-	key->tos = ip->tos;
+	// Mask out ECN bits so ECN marking differences do not defeat request/reply cache sharing.
+	key->tos = ip->tos & 0xfc;
 	return read_ports(skb, (void *)(ip + 1), ip->protocol, &key->sport, &key->dport);
 }
 
@@ -303,7 +379,7 @@ static inline int flow_key6_of(struct __sk_buff *skb, const struct ipv6hdr *ip,
 	key->saddr = ip->saddr;
 	key->daddr = ip->daddr;
 	key->protocol = ip->nexthdr;
-	key->tos = (((const __u8 *)ip)[0] << 4) | (((const __u8 *)ip)[1] >> 4);
+	key->tos = ((((const __u8 *)ip)[0] << 4) | (((const __u8 *)ip)[1] >> 4)) & 0xfc;
 	return read_ports(skb, (void *)(ip + 1), ip->nexthdr, &key->sport, &key->dport);
 }
 
@@ -323,7 +399,7 @@ static inline int is_service6(const struct in6_addr *addr, __be16 port, __u8 pro
 __attribute__((always_inline))
 static inline int lookup_route4(struct __sk_buff *skb, const struct flow_key4 *key,
                                  __u32 output_ifindex, struct flow_value4 *route) {
-	__u64 now = bpf_ktime_get_ns();
+	__u64 now = bpf_ktime_get_coarse_ns();
 	struct flow_value4 *cached = bpf_map_lookup_elem(&flow_cache4, key);
 	if (cached && now < cached->expires_at_ns &&
 	    (output_ifindex == 0 || cached->ifindex == output_ifindex)) {
@@ -369,7 +445,7 @@ static inline int lookup_route4(struct __sk_buff *skb, const struct flow_key4 *k
 __attribute__((always_inline))
 static inline int lookup_route6(struct __sk_buff *skb, const struct flow_key6 *key,
                                  __u32 output_ifindex, struct flow_value6 *route) {
-	__u64 now = bpf_ktime_get_ns();
+	__u64 now = bpf_ktime_get_coarse_ns();
 	struct flow_value6 *cached = bpf_map_lookup_elem(&flow_cache6, key);
 	if (cached && now < cached->expires_at_ns &&
 	    (output_ifindex == 0 || cached->ifindex == output_ifindex)) {
@@ -467,9 +543,9 @@ static inline int is_remote_pod_ip(__u32 addr) {
 }
 
 // Leave expired TTLs to the stack for ICMP Time Exceeded generation.
+// Keep skb->csum coherent for CHECKSUM_COMPLETE NICs.
 __attribute__((always_inline))
-static inline int dec_ttl(struct __sk_buff *skb, struct iphdr *ip) {
-	__u8 ttl = ip->ttl;
+static inline int dec_ttl_fields(struct __sk_buff *skb, __u8 ttl, __u8 protocol) {
 	if (ttl <= 1) {
 		return -1;
 	}
@@ -477,10 +553,10 @@ static inline int dec_ttl(struct __sk_buff *skb, struct iphdr *ip) {
 	__u8 new_ttl = ttl - 1;
 
 	// TTL shares a 16-bit checksum word with protocol, which remains unchanged.
-	__u16 old_word = ((__u16)ttl << 8) | ip->protocol;
-	__u16 new_word = ((__u16)new_ttl << 8) | ip->protocol;
+	__u16 old_word = ((__u16)ttl << 8) | protocol;
+	__u16 new_word = ((__u16)new_ttl << 8) | protocol;
 
-	if (bpf_skb_store_bytes(skb, IP_TTL_OFF, &new_ttl, 1, 0) < 0) {
+	if (bpf_skb_store_bytes(skb, IP_TTL_OFF, &new_ttl, 1, BPF_F_RECOMPUTE_CSUM) < 0) {
 		return -1;
 	}
 
@@ -492,6 +568,51 @@ static inline int dec_ttl(struct __sk_buff *skb, struct iphdr *ip) {
 		return -1;
 	}
 
+	return 0;
+}
+
+__attribute__((always_inline))
+static inline int rewrite_ipv4_addr(struct __sk_buff *skb, __u32 addr_off,
+                                     __be32 old_addr, __be32 new_addr, __u8 protocol) {
+	__u32 l4_off = (protocol == IPPROTO_TCP) ? TCP_CHECK_OFF4 : UDP_CHECK_OFF4;
+	__u64 l4_flags = BPF_F_PSEUDO_HDR | sizeof(__be32);
+	if (protocol == IPPROTO_UDP) {
+		l4_flags |= BPF_F_MARK_MANGLED_0;
+	}
+	if (bpf_l4_csum_replace(skb, l4_off, old_addr, new_addr, l4_flags) < 0) {
+		return -1;
+	}
+	if (bpf_l3_csum_replace(skb, IP_CHECK_OFF, old_addr, new_addr, sizeof(__be32)) < 0) {
+		return -1;
+	}
+	if (bpf_skb_store_bytes(skb, addr_off, &new_addr, sizeof(new_addr), BPF_F_RECOMPUTE_CSUM) < 0) {
+		return -1;
+	}
+	return 0;
+}
+
+__attribute__((always_inline))
+static inline int rewrite_ipv6_addr(struct __sk_buff *skb, __u32 addr_off,
+                                     const struct in6_addr *old_addr,
+                                     const __u32 new_words[4], __u8 protocol) {
+	__u32 l4_off = (protocol == IPPROTO_TCP) ? TCP_CHECK_OFF6 : UDP_CHECK_OFF6;
+	__u64 l4_flags = BPF_F_PSEUDO_HDR | sizeof(__u32);
+	if (protocol == IPPROTO_UDP) {
+		l4_flags |= BPF_F_MARK_MANGLED_0;
+	}
+#pragma unroll
+	for (int i = 0; i < 4; i++) {
+		__u32 ow = old_addr->s6_addr32[i];
+		__u32 nw = new_words[i];
+		if (ow != nw) {
+			if (bpf_l4_csum_replace(skb, l4_off, ow, nw, l4_flags) < 0) {
+				return -1;
+			}
+		}
+	}
+	if (bpf_skb_store_bytes(skb, addr_off, new_words, sizeof(struct in6_addr), BPF_F_RECOMPUTE_CSUM) < 0) {
+		return -1;
+	}
 	return 0;
 }
 
@@ -539,24 +660,22 @@ static inline int check_mtu(struct __sk_buff *skb, __u32 ifindex, __u32 egress_m
 __attribute__((always_inline))
 static inline int redirect_via(struct __sk_buff *skb,
                                struct iphdr *ip,
+                               const struct flow_key4 *key,
                                enum forwarding_target target,
                                __u32 egress_mtu,
                                __u32 miss_stat) {
-	__u32 remote_pod = ip->daddr;
+	__u32 remote_pod = key->daddr;
 	if (target == FORWARD_TO_LOCAL_POD) {
-		remote_pod = ip->saddr;
+		remote_pod = key->saddr;
 	}
 	if (target != FORWARD_SERVICE_REPLY && !is_remote_pod_ip(remote_pod)) {
 		increment_stat(STAT_PASS);
 		return TC_ACT_OK;
 	}
 
-	struct flow_key4 key = {};
-	if (flow_key4_of(skb, ip, &key) < 0) {
-		return TC_ACT_OK;
-	}
+	__u8 ttl = ip->ttl;
 	struct flow_value4 route = {};
-	int fib_ret = lookup_route4(skb, &key, 0, &route);
+	int fib_ret = lookup_route4(skb, key, 0, &route);
 	switch (fib_ret) {
 	case BPF_FIB_LKUP_RET_SUCCESS:
 		break;
@@ -576,11 +695,11 @@ static inline int redirect_via(struct __sk_buff *skb,
 		return TC_ACT_OK;
 	}
 
-	if (ip->ttl <= 1) {
+	if (ttl <= 1) {
 		increment_stat(STAT_TTL_EXPIRED);
 		return TC_ACT_OK;
 	}
-	if (dec_ttl(skb, ip) < 0) {
+	if (dec_ttl_fields(skb, ttl, key->protocol) < 0) {
 		increment_stat(miss_stat);
 		return TC_ACT_SHOT;
 	}
@@ -595,22 +714,24 @@ static inline int redirect_via(struct __sk_buff *skb,
 	return ret;
 }
 
-// Service requests enter OVS with their original IP tuple and a routing Ethernet header.
+// Steer packets into OVS through antrea-gw0 with the routing Ethernet header.
 __attribute__((always_inline))
-static inline int redirect_service(struct __sk_buff *skb, const struct node_config *config,
-                                    __be16 protocol) {
+static inline int redirect_to_gateway(struct __sk_buff *skb, const struct node_config *config,
+                                      __be16 protocol, __u32 ok_stat) {
 	struct ethhdr eth = {};
 	__builtin_memcpy(eth.h_source, config->gateway_mac, ETH_ALEN);
 	const __u8 virtual_mac[ETH_ALEN] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
 	__builtin_memcpy(eth.h_dest, virtual_mac, ETH_ALEN);
 	eth.h_proto = protocol;
-	if (bpf_skb_store_bytes(skb, 0, &eth, sizeof(eth), 0) < 0) {
+	if (bpf_skb_store_bytes(skb, 0, &eth, sizeof(eth), BPF_F_RECOMPUTE_CSUM) < 0) {
 		increment_stat(STAT_RETURN_MISS);
 		return TC_ACT_SHOT;
 	}
 	int ret = bpf_redirect(config->gateway_ifindex, 0);
 	if (ret == TC_ACT_REDIRECT) {
-		increment_stat(STAT_SERVICE_REQUEST);
+		increment_stat(ok_stat);
+	} else {
+		increment_stat(STAT_RETURN_MISS);
 	}
 	return ret;
 }
@@ -623,7 +744,8 @@ static inline int service_request4(struct __sk_buff *skb, struct iphdr *ip,
 		increment_stat(STAT_TOO_BIG);
 		return TC_ACT_OK;
 	}
-	if (ip->ttl <= 1) {
+	__u8 ttl = ip->ttl;
+	if (ttl <= 1) {
 		increment_stat(STAT_TTL_EXPIRED);
 		return TC_ACT_OK;
 	}
@@ -640,14 +762,135 @@ static inline int service_request4(struct __sk_buff *skb, struct iphdr *ip,
 		increment_stat(STAT_RETURN_MISS);
 		return TC_ACT_OK;
 	}
-	if (dec_ttl(skb, ip) < 0) {
+	if (dec_ttl_fields(skb, ttl, key->protocol) < 0) {
 		increment_stat(STAT_RETURN_MISS);
 		return TC_ACT_SHOT;
 	}
-	return redirect_service(skb, config, __builtin_bswap16(ETH_P_IP));
+	return redirect_to_gateway(skb, config, __builtin_bswap16(ETH_P_IP), STAT_SERVICE_REQUEST);
 }
 
-// Gateway ingress: forward local Pod traffic to a peer Node.
+// Forward remote-backend OVS virtual-IP SNAT packets directly using the local gateway IP,
+// avoiding host masquerade on this Node and enabling Pod-CIDR acceleration on the backend Node.
+__attribute__((always_inline))
+static inline int forward_vsvc4(struct __sk_buff *skb, struct iphdr *ip,
+                                 const struct flow_key4 *key,
+                                 const struct node_config *config) {
+	if (!is_remote_pod_ip(key->daddr)) {
+		increment_stat(STAT_PASS);
+		return TC_ACT_OK;
+	}
+	__u8 ttl = ip->ttl;
+	if (ttl <= 1) {
+		increment_stat(STAT_TTL_EXPIRED);
+		return TC_ACT_OK;
+	}
+	struct flow_key4 out_key = {
+		.saddr = config->ipv4.gateway_ip,
+		.daddr = key->daddr,
+		.sport = key->sport,
+		.dport = key->dport,
+		.protocol = key->protocol,
+		.tos = key->tos,
+	};
+	struct flow_value4 route = {};
+	int fib_ret = lookup_route4(skb, &out_key, 0, &route);
+	switch (fib_ret) {
+	case BPF_FIB_LKUP_RET_SUCCESS:
+		break;
+	case BPF_FIB_LKUP_RET_FRAG_NEEDED:
+		increment_stat(STAT_TOO_BIG);
+		return TC_ACT_OK;
+	default:
+		increment_stat(STAT_FWD_MISS);
+		return TC_ACT_OK;
+	}
+	if (check_mtu(skb, route.ifindex, route.mtu) != BPF_MTU_CHK_RET_SUCCESS) {
+		increment_stat(STAT_TOO_BIG);
+		return TC_ACT_OK;
+	}
+
+	__u64 now = bpf_ktime_get_coarse_ns();
+	struct nat_key4 rev = {
+		.saddr = key->daddr,
+		.daddr = config->ipv4.gateway_ip,
+		.sport = key->dport,
+		.dport = key->sport,
+		.protocol = key->protocol,
+	};
+	__u64 *exp = bpf_map_lookup_elem(&vsvc_nat4, &rev);
+	if (exp) {
+		if (now + VSVC_NAT_REFRESH_NS >= *exp) {
+			*exp = now + VSVC_NAT_TTL_NS;
+		}
+	} else {
+		__u64 new_exp = now + VSVC_NAT_TTL_NS;
+		if (bpf_map_update_elem(&vsvc_nat4, &rev, &new_exp, BPF_ANY) < 0) {
+			increment_stat(STAT_FWD_MISS);
+			return TC_ACT_OK;
+		}
+	}
+
+	if (rewrite_ipv4_addr(skb, IP_SADDR_OFF, key->saddr, config->ipv4.gateway_ip, key->protocol) < 0 ||
+	    dec_ttl_fields(skb, ttl, key->protocol) < 0) {
+		increment_stat(STAT_FWD_MISS);
+		return TC_ACT_SHOT;
+	}
+
+	struct bpf_redir_neigh neighbor = {};
+	neighbor.nh_family = AF_INET;
+	neighbor.ipv4_nh = route.next_hop;
+	int ret = bpf_redirect_neigh(route.ifindex, &neighbor, sizeof(neighbor), 0);
+	if (ret == TC_ACT_REDIRECT) {
+		increment_stat(STAT_FWD);
+	} else {
+		increment_stat(STAT_FWD_MISS);
+	}
+	return ret;
+}
+
+__attribute__((always_inline))
+static inline int return_vsvc4(struct __sk_buff *skb, struct iphdr *ip,
+                                const struct flow_key4 *key,
+                                const struct node_config *config) {
+	struct nat_key4 rev = {
+		.saddr = key->saddr,
+		.daddr = key->daddr,
+		.sport = key->sport,
+		.dport = key->dport,
+		.protocol = key->protocol,
+	};
+	__u64 *exp = bpf_map_lookup_elem(&vsvc_nat4, &rev);
+	if (exp == 0) {
+		increment_stat(STAT_PASS);
+		return TC_ACT_OK;
+	}
+	__u64 now = bpf_ktime_get_coarse_ns();
+	if (now >= *exp) {
+		increment_stat(STAT_PASS);
+		return TC_ACT_OK;
+	}
+	if (now + VSVC_NAT_REFRESH_NS >= *exp) {
+		*exp = now + VSVC_NAT_TTL_NS;
+	}
+
+	if (check_mtu(skb, config->gateway_ifindex, config->gateway_mtu) != BPF_MTU_CHK_RET_SUCCESS) {
+		increment_stat(STAT_TOO_BIG);
+		return TC_ACT_OK;
+	}
+	__u8 ttl = ip->ttl;
+	if (ttl <= 1) {
+		increment_stat(STAT_TTL_EXPIRED);
+		return TC_ACT_OK;
+	}
+	if (rewrite_ipv4_addr(skb, IP_DADDR_OFF, key->daddr, config->ipv4.virtual_service_ip, key->protocol) < 0 ||
+	    dec_ttl_fields(skb, ttl, key->protocol) < 0) {
+		increment_stat(STAT_RETURN_MISS);
+		return TC_ACT_SHOT;
+	}
+	return redirect_to_gateway(skb, config, __builtin_bswap16(ETH_P_IP), STAT_RETURN);
+}
+
+// Gateway ingress: forward local Pod traffic, virtual-IP SNAT traffic, and Service replies.
 __attribute__((always_inline))
 static inline int forward_ipv4(struct __sk_buff *skb, struct iphdr *ip) {
 	struct node_config *config = load_config();
@@ -657,34 +900,44 @@ static inline int forward_ipv4(struct __sk_buff *skb, struct iphdr *ip) {
 	}
 	struct flow_key4 key = {};
 	if (flow_key4_of(skb, ip, &key) < 0) {
+		increment_stat(STAT_PASS);
 		return TC_ACT_OK;
 	}
+
+	// Check local Pod CIDR first with cheap bitwise arithmetic before Service hash lookups.
+	if (is_local_pod_ip(config, key.saddr)) {
+		int ret = redirect_via(skb, ip, &key, FORWARD_TO_REMOTE_NODE, 0, STAT_FWD_MISS);
+		if (ret == TC_ACT_REDIRECT) {
+			increment_stat(STAT_FWD);
+		}
+		return ret;
+	}
+
+	if (config->ipv4.virtual_service_ip != 0 &&
+	    key.saddr == config->ipv4.virtual_service_ip &&
+	    config->ipv4.gateway_ip != 0) {
+		return forward_vsvc4(skb, ip, &key, config);
+	}
+
+	// Leave locally originated Service replies destined to the gateway IP on the host stack.
+	if (config->ipv4.gateway_ip != 0 && key.daddr == config->ipv4.gateway_ip) {
+		increment_stat(STAT_PASS);
+		return TC_ACT_OK;
+	}
+
 	if (is_service4(key.saddr, key.sport, key.protocol)) {
-		int ret = redirect_via(skb, ip, FORWARD_SERVICE_REPLY, 0, STAT_FWD_MISS);
+		int ret = redirect_via(skb, ip, &key, FORWARD_SERVICE_REPLY, 0, STAT_FWD_MISS);
 		if (ret == TC_ACT_REDIRECT) {
 			increment_stat(STAT_SERVICE_REPLY);
 		}
 		return ret;
 	}
 
-	if (!is_local_pod_ip(config, ip->saddr)) {
-		increment_stat(STAT_PASS);
-		return TC_ACT_OK;
-	}
-
-	int ret = redirect_via(skb,
-	                       ip,
-	                       FORWARD_TO_REMOTE_NODE,
-	                       0,
-	                       STAT_FWD_MISS);
-	if (ret == TC_ACT_REDIRECT) {
-		increment_stat(STAT_FWD);
-	}
-
-	return ret;
+	increment_stat(STAT_PASS);
+	return TC_ACT_OK;
 }
 
-// Transport ingress: deliver remote Pod traffic through the gateway to OVS.
+// Host ingress: steer Service requests, restore virtual-IP replies, and deliver remote Pod traffic.
 __attribute__((always_inline))
 static inline int return_ipv4(struct __sk_buff *skb, struct iphdr *ip) {
 	struct node_config *config = load_config();
@@ -694,28 +947,31 @@ static inline int return_ipv4(struct __sk_buff *skb, struct iphdr *ip) {
 	}
 	struct flow_key4 key = {};
 	if (flow_key4_of(skb, ip, &key) < 0) {
-		return TC_ACT_OK;
-	}
-	if (is_service4(key.daddr, key.dport, key.protocol)) {
-		return service_request4(skb, ip, &key, config);
-	}
-
-	// Match the forward path scope so host conntrack sees neither direction of accelerated flows.
-	if (!is_local_pod_ip(config, ip->daddr)) {
 		increment_stat(STAT_PASS);
 		return TC_ACT_OK;
 	}
 
-	int ret = redirect_via(skb,
-	                       ip,
-	                       FORWARD_TO_LOCAL_POD,
-	                       config->gateway_mtu,
-	                       STAT_RETURN_MISS);
-	if (ret == TC_ACT_REDIRECT) {
-		increment_stat(STAT_RETURN);
+	// Fast path for local Pod destinations (Pod-to-Pod) avoids svc_front lookup.
+	if (is_local_pod_ip(config, key.daddr)) {
+		int ret = redirect_via(skb, ip, &key, FORWARD_TO_LOCAL_POD, config->gateway_mtu, STAT_RETURN_MISS);
+		if (ret == TC_ACT_REDIRECT) {
+			increment_stat(STAT_RETURN);
+		}
+		return ret;
 	}
 
-	return ret;
+	if (config->ipv4.gateway_ip != 0 &&
+	    key.daddr == config->ipv4.gateway_ip &&
+	    config->ipv4.virtual_service_ip != 0) {
+		return return_vsvc4(skb, ip, &key, config);
+	}
+
+	if (is_service4(key.daddr, key.dport, key.protocol)) {
+		return service_request4(skb, ip, &key, config);
+	}
+
+	increment_stat(STAT_PASS);
+	return TC_ACT_OK;
 }
 
 // Accept TCP/UDP without extension headers. ICMPv6, fragments and jumbograms stay with the stack.
@@ -752,10 +1008,7 @@ static inline int is_local_pod_ipv6(const struct node_config *config,
 		return 0;
 	}
 
-	if (addr->s6_addr32[0] == config->ipv6.gateway_ip[0] &&
-	    addr->s6_addr32[1] == config->ipv6.gateway_ip[1] &&
-	    addr->s6_addr32[2] == config->ipv6.gateway_ip[2] &&
-	    addr->s6_addr32[3] == config->ipv6.gateway_ip[3]) {
+	if (ipv6_equal_words(addr, config->ipv6.gateway_ip)) {
 		return 0;
 	}
 
@@ -796,24 +1049,22 @@ static inline int is_remote_pod_ipv6(const struct in6_addr *addr) {
 __attribute__((always_inline))
 static inline int redirect_via6(struct __sk_buff *skb,
                                 struct ipv6hdr *ip,
+                                const struct flow_key6 *key,
                                 enum forwarding_target target,
                                 __u32 egress_mtu,
                                 __u32 miss_stat) {
-	const struct in6_addr *remote_pod = &ip->daddr;
+	const struct in6_addr *remote_pod = &key->daddr;
 	if (target == FORWARD_TO_LOCAL_POD) {
-		remote_pod = &ip->saddr;
+		remote_pod = &key->saddr;
 	}
 	if (target != FORWARD_SERVICE_REPLY && !is_remote_pod_ipv6(remote_pod)) {
 		increment_stat(STAT_PASS);
 		return TC_ACT_OK;
 	}
 
-	struct flow_key6 key = {};
-	if (flow_key6_of(skb, ip, &key) < 0) {
-		return TC_ACT_OK;
-	}
+	__u8 hop_limit = ip->hop_limit;
 	struct flow_value6 route = {};
-	int fib_ret = lookup_route6(skb, &key, 0, &route);
+	int fib_ret = lookup_route6(skb, key, 0, &route);
 	switch (fib_ret) {
 	case BPF_FIB_LKUP_RET_SUCCESS:
 		break;
@@ -833,13 +1084,13 @@ static inline int redirect_via6(struct __sk_buff *skb,
 		return TC_ACT_OK;
 	}
 
-	if (ip->hop_limit <= 1) {
+	if (hop_limit <= 1) {
 		increment_stat(STAT_TTL_EXPIRED);
 		return TC_ACT_OK;
 	}
 
-	__u8 hop_limit = ip->hop_limit - 1;
-	if (bpf_skb_store_bytes(skb, IPV6_HOP_LIMIT_OFF, &hop_limit, 1, 0) < 0) {
+	__u8 new_hl = hop_limit - 1;
+	if (bpf_skb_store_bytes(skb, IPV6_HOP_LIMIT_OFF, &new_hl, 1, BPF_F_RECOMPUTE_CSUM) < 0) {
 		increment_stat(miss_stat);
 		return TC_ACT_SHOT;
 	}
@@ -862,7 +1113,8 @@ static inline int service_request6(struct __sk_buff *skb, struct ipv6hdr *ip,
 		increment_stat(STAT_TOO_BIG);
 		return TC_ACT_OK;
 	}
-	if (ip->hop_limit <= 1) {
+	__u8 hop_limit = ip->hop_limit;
+	if (hop_limit <= 1) {
 		increment_stat(STAT_TTL_EXPIRED);
 		return TC_ACT_OK;
 	}
@@ -879,15 +1131,136 @@ static inline int service_request6(struct __sk_buff *skb, struct ipv6hdr *ip,
 		increment_stat(STAT_RETURN_MISS);
 		return TC_ACT_OK;
 	}
-	__u8 hop_limit = ip->hop_limit - 1;
-	if (bpf_skb_store_bytes(skb, IPV6_HOP_LIMIT_OFF, &hop_limit, 1, 0) < 0) {
+	__u8 new_hl = hop_limit - 1;
+	if (bpf_skb_store_bytes(skb, IPV6_HOP_LIMIT_OFF, &new_hl, 1, BPF_F_RECOMPUTE_CSUM) < 0) {
 		increment_stat(STAT_RETURN_MISS);
 		return TC_ACT_SHOT;
 	}
-	return redirect_service(skb, config, __builtin_bswap16(ETH_P_IPV6));
+	return redirect_to_gateway(skb, config, __builtin_bswap16(ETH_P_IPV6), STAT_SERVICE_REQUEST);
 }
 
-// Gateway ingress: forward local Pod traffic to a peer Node.
+__attribute__((always_inline))
+static inline int forward_vsvc6(struct __sk_buff *skb, struct ipv6hdr *ip,
+                                 const struct flow_key6 *key,
+                                 const struct node_config *config) {
+	if (!is_remote_pod_ipv6(&key->daddr)) {
+		increment_stat(STAT_PASS);
+		return TC_ACT_OK;
+	}
+	__u8 hop_limit = ip->hop_limit;
+	if (hop_limit <= 1) {
+		increment_stat(STAT_TTL_EXPIRED);
+		return TC_ACT_OK;
+	}
+	struct flow_key6 out_key = {};
+	__builtin_memcpy(&out_key.saddr, config->ipv6.gateway_ip, sizeof(out_key.saddr));
+	out_key.daddr = key->daddr;
+	out_key.sport = key->sport;
+	out_key.dport = key->dport;
+	out_key.protocol = key->protocol;
+	out_key.tos = key->tos;
+
+	struct flow_value6 route = {};
+	int fib_ret = lookup_route6(skb, &out_key, 0, &route);
+	switch (fib_ret) {
+	case BPF_FIB_LKUP_RET_SUCCESS:
+		break;
+	case BPF_FIB_LKUP_RET_FRAG_NEEDED:
+		increment_stat(STAT_TOO_BIG);
+		return TC_ACT_OK;
+	default:
+		increment_stat(STAT_FWD_MISS);
+		return TC_ACT_OK;
+	}
+	if (check_mtu(skb, route.ifindex, route.mtu) != BPF_MTU_CHK_RET_SUCCESS) {
+		increment_stat(STAT_TOO_BIG);
+		return TC_ACT_OK;
+	}
+
+	__u64 now = bpf_ktime_get_coarse_ns();
+	struct nat_key6 rev = {};
+	rev.saddr = key->daddr;
+	__builtin_memcpy(&rev.daddr, config->ipv6.gateway_ip, sizeof(rev.daddr));
+	rev.sport = key->dport;
+	rev.dport = key->sport;
+	rev.protocol = key->protocol;
+
+	__u64 *exp = bpf_map_lookup_elem(&vsvc_nat6, &rev);
+	if (exp) {
+		if (now + VSVC_NAT_REFRESH_NS >= *exp) {
+			*exp = now + VSVC_NAT_TTL_NS;
+		}
+	} else {
+		__u64 new_exp = now + VSVC_NAT_TTL_NS;
+		if (bpf_map_update_elem(&vsvc_nat6, &rev, &new_exp, BPF_ANY) < 0) {
+			increment_stat(STAT_FWD_MISS);
+			return TC_ACT_OK;
+		}
+	}
+
+	__u8 new_hl = hop_limit - 1;
+	if (rewrite_ipv6_addr(skb, IPV6_SADDR_OFF, &key->saddr, config->ipv6.gateway_ip, key->protocol) < 0 ||
+	    bpf_skb_store_bytes(skb, IPV6_HOP_LIMIT_OFF, &new_hl, 1, BPF_F_RECOMPUTE_CSUM) < 0) {
+		increment_stat(STAT_FWD_MISS);
+		return TC_ACT_SHOT;
+	}
+
+	struct bpf_redir_neigh neighbor = {};
+	neighbor.nh_family = AF_INET6;
+	__builtin_memcpy(neighbor.ipv6_nh, &route.next_hop, sizeof(neighbor.ipv6_nh));
+	int ret = bpf_redirect_neigh(route.ifindex, &neighbor, sizeof(neighbor), 0);
+	if (ret == TC_ACT_REDIRECT) {
+		increment_stat(STAT_FWD);
+	} else {
+		increment_stat(STAT_FWD_MISS);
+	}
+	return ret;
+}
+
+__attribute__((always_inline))
+static inline int return_vsvc6(struct __sk_buff *skb, struct ipv6hdr *ip,
+                                const struct flow_key6 *key,
+                                const struct node_config *config) {
+	struct nat_key6 rev = {
+		.saddr = key->saddr,
+		.daddr = key->daddr,
+		.sport = key->sport,
+		.dport = key->dport,
+		.protocol = key->protocol,
+	};
+	__u64 *exp = bpf_map_lookup_elem(&vsvc_nat6, &rev);
+	if (exp == 0) {
+		increment_stat(STAT_PASS);
+		return TC_ACT_OK;
+	}
+	__u64 now = bpf_ktime_get_coarse_ns();
+	if (now >= *exp) {
+		increment_stat(STAT_PASS);
+		return TC_ACT_OK;
+	}
+	if (now + VSVC_NAT_REFRESH_NS >= *exp) {
+		*exp = now + VSVC_NAT_TTL_NS;
+	}
+
+	if (check_mtu(skb, config->gateway_ifindex, config->gateway_mtu) != BPF_MTU_CHK_RET_SUCCESS) {
+		increment_stat(STAT_TOO_BIG);
+		return TC_ACT_OK;
+	}
+	__u8 hop_limit = ip->hop_limit;
+	if (hop_limit <= 1) {
+		increment_stat(STAT_TTL_EXPIRED);
+		return TC_ACT_OK;
+	}
+	__u8 new_hl = hop_limit - 1;
+	if (rewrite_ipv6_addr(skb, IPV6_DADDR_OFF, &key->daddr, config->ipv6.virtual_service_ip, key->protocol) < 0 ||
+	    bpf_skb_store_bytes(skb, IPV6_HOP_LIMIT_OFF, &new_hl, 1, BPF_F_RECOMPUTE_CSUM) < 0) {
+		increment_stat(STAT_RETURN_MISS);
+		return TC_ACT_SHOT;
+	}
+	return redirect_to_gateway(skb, config, __builtin_bswap16(ETH_P_IPV6), STAT_RETURN);
+}
+
+// Gateway ingress: forward local Pod traffic, virtual-IP SNAT traffic, and Service replies.
 __attribute__((always_inline))
 static inline int forward_ipv6(struct __sk_buff *skb, struct ipv6hdr *ip) {
 	struct node_config *config = load_config();
@@ -897,34 +1270,43 @@ static inline int forward_ipv6(struct __sk_buff *skb, struct ipv6hdr *ip) {
 	}
 	struct flow_key6 key = {};
 	if (flow_key6_of(skb, ip, &key) < 0) {
+		increment_stat(STAT_PASS);
 		return TC_ACT_OK;
 	}
+
+	if (is_local_pod_ipv6(config, &key.saddr)) {
+		int ret = redirect_via6(skb, ip, &key, FORWARD_TO_REMOTE_NODE, 0, STAT_FWD_MISS);
+		if (ret == TC_ACT_REDIRECT) {
+			increment_stat(STAT_FWD);
+		}
+		return ret;
+	}
+
+	if (ipv6_nonzero_words(config->ipv6.virtual_service_ip) &&
+	    ipv6_equal_words(&key.saddr, config->ipv6.virtual_service_ip) &&
+	    ipv6_nonzero_words(config->ipv6.gateway_ip)) {
+		return forward_vsvc6(skb, ip, &key, config);
+	}
+
+	if (ipv6_nonzero_words(config->ipv6.gateway_ip) &&
+	    ipv6_equal_words(&key.daddr, config->ipv6.gateway_ip)) {
+		increment_stat(STAT_PASS);
+		return TC_ACT_OK;
+	}
+
 	if (is_service6(&key.saddr, key.sport, key.protocol)) {
-		int ret = redirect_via6(skb, ip, FORWARD_SERVICE_REPLY, 0, STAT_FWD_MISS);
+		int ret = redirect_via6(skb, ip, &key, FORWARD_SERVICE_REPLY, 0, STAT_FWD_MISS);
 		if (ret == TC_ACT_REDIRECT) {
 			increment_stat(STAT_SERVICE_REPLY);
 		}
 		return ret;
 	}
 
-	if (!is_local_pod_ipv6(config, &ip->saddr)) {
-		increment_stat(STAT_PASS);
-		return TC_ACT_OK;
-	}
-
-	int ret = redirect_via6(skb,
-	                        ip,
-	                        FORWARD_TO_REMOTE_NODE,
-	                        0,
-	                        STAT_FWD_MISS);
-	if (ret == TC_ACT_REDIRECT) {
-		increment_stat(STAT_FWD);
-	}
-
-	return ret;
+	increment_stat(STAT_PASS);
+	return TC_ACT_OK;
 }
 
-// Transport ingress: deliver remote Pod traffic through the gateway to OVS.
+// Host ingress: steer Service requests, restore virtual-IP replies, and deliver remote Pod traffic.
 __attribute__((always_inline))
 static inline int return_ipv6(struct __sk_buff *skb, struct ipv6hdr *ip) {
 	struct node_config *config = load_config();
@@ -934,28 +1316,30 @@ static inline int return_ipv6(struct __sk_buff *skb, struct ipv6hdr *ip) {
 	}
 	struct flow_key6 key = {};
 	if (flow_key6_of(skb, ip, &key) < 0) {
-		return TC_ACT_OK;
-	}
-	if (is_service6(&key.daddr, key.dport, key.protocol)) {
-		return service_request6(skb, ip, &key, config);
-	}
-
-	// Match the forward path scope so host conntrack sees neither direction of accelerated flows.
-	if (!is_local_pod_ipv6(config, &ip->daddr)) {
 		increment_stat(STAT_PASS);
 		return TC_ACT_OK;
 	}
 
-	int ret = redirect_via6(skb,
-	                        ip,
-	                        FORWARD_TO_LOCAL_POD,
-	                        config->gateway_mtu,
-	                        STAT_RETURN_MISS);
-	if (ret == TC_ACT_REDIRECT) {
-		increment_stat(STAT_RETURN);
+	if (is_local_pod_ipv6(config, &key.daddr)) {
+		int ret = redirect_via6(skb, ip, &key, FORWARD_TO_LOCAL_POD, config->gateway_mtu, STAT_RETURN_MISS);
+		if (ret == TC_ACT_REDIRECT) {
+			increment_stat(STAT_RETURN);
+		}
+		return ret;
 	}
 
-	return ret;
+	if (ipv6_nonzero_words(config->ipv6.gateway_ip) &&
+	    ipv6_equal_words(&key.daddr, config->ipv6.gateway_ip) &&
+	    ipv6_nonzero_words(config->ipv6.virtual_service_ip)) {
+		return return_vsvc6(skb, ip, &key, config);
+	}
+
+	if (is_service6(&key.daddr, key.dport, key.protocol)) {
+		return service_request6(skb, ip, &key, config);
+	}
+
+	increment_stat(STAT_PASS);
+	return TC_ACT_OK;
 }
 
 // TC entry points retained in the ELF object for the Go client.
