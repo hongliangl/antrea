@@ -299,8 +299,7 @@ type Client struct {
 	nodeNetworkPolicyIPSetsIPv4 sync.Map
 	// nodeNetworkPolicyIPSetsIPv6 caches all existing IPv6 ipsets for NodeNetworkPolicy.
 	nodeNetworkPolicyIPSetsIPv6 sync.Map
-	// ipsetMutex serializes syncIPSet with direct NodeNetworkPolicy ipset updates
-	// (AddOrUpdateNodeNetworkPolicyIPSet and DeleteNodeNetworkPolicyIPSet).
+	// ipsetMutex serializes syncIPSet with NodeNetworkPolicy updates and cached member deletions.
 	ipsetMutex sync.Mutex
 	// iptablesCache caches all existing iptables chains and rules for the features relying on it.
 	iptablesCache *iptablesCache
@@ -3105,6 +3104,9 @@ func (c *Client) addNodeIP(podCIDR *net.IPNet, nodeIP net.IP) error {
 // deleteNodeIP deletes NodeIPs from the ipset when a Node leaves the cluster.
 // The ipset is consumed with encap mode when multicast is enabled.
 func (c *Client) deleteNodeIP(podCIDR *net.IPNet) error {
+	c.ipsetMutex.Lock()
+	defer c.ipsetMutex.Unlock()
+
 	if !c.multicastEnabled || !c.networkConfig.TrafficEncapMode.SupportsEncap() {
 		return nil
 	}
@@ -3852,6 +3854,9 @@ func (c *Client) deleteNodePortConfigsNFTables(nodePortAddresses []net.IP, port 
 }
 
 func (c *Client) deleteNodePortConfigsIPsets(nodePortAddresses []net.IP, port uint16, protocol binding.Protocol) error {
+	c.ipsetMutex.Lock()
+	defer c.ipsetMutex.Unlock()
+
 	isIPv6 := isIPv6Protocol(protocol)
 	transProtocol := getTransProtocolStr(protocol)
 	setName := getNodePortIPSetName(isIPv6)
@@ -3969,6 +3974,9 @@ func (c *Client) deleteExternalIPConfigsNFTables(externalIP net.IP) error {
 }
 
 func (c *Client) deleteExternalIPConfigsIPsets(externalIP net.IP) error {
+	c.ipsetMutex.Lock()
+	defer c.ipsetMutex.Unlock()
+
 	externalIPStr := externalIP.String()
 	isIPv6 := utilnet.IsIPv6(externalIP)
 	setName := getExternalIPIPSetName(isIPv6)

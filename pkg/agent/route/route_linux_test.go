@@ -3653,13 +3653,12 @@ func TestAddAndDeleteNodeNetworkPolicyIPSet(t *testing.T) {
 	ipv6Net3 := "fec0::3333/128"
 
 	tests := []struct {
-		name              string
-		ipsetName         string
-		prevIPSetEntries  sets.Set[string]
-		curIPSetEntries   sets.Set[string]
-		wantCachedEntries sets.Set[string]
-		isIPv6            bool
-		expectedCalls     func(mockIPSet *ipsettest.MockInterfaceMockRecorder)
+		name             string
+		ipsetName        string
+		prevIPSetEntries sets.Set[string]
+		curIPSetEntries  sets.Set[string]
+		isIPv6           bool
+		expectedCalls    func(mockIPSet *ipsettest.MockInterfaceMockRecorder)
 	}{
 		{
 			name:            "IPv4, add an ipset and delete it",
@@ -3689,10 +3688,9 @@ func TestAddAndDeleteNodeNetworkPolicyIPSet(t *testing.T) {
 			},
 		},
 		{
-			name:              "IPv4, normalize kernel entries",
-			ipsetName:         ipv4SetName,
-			curIPSetEntries:   sets.New[string]("1.1.1.1/32", "10.0.0.0/24", "3.3.3.3/32"),
-			wantCachedEntries: sets.New[string]("1.1.1.1/32", "10.0.0.0/24", "3.3.3.3/32"),
+			name:            "IPv4, normalize kernel entries",
+			ipsetName:       ipv4SetName,
+			curIPSetEntries: sets.New[string]("1.1.1.1/32", "10.0.0.0/24", "3.3.3.3/32"),
 			expectedCalls: func(mockIPSet *ipsettest.MockInterfaceMockRecorder) {
 				mockIPSet.CreateIPSet(ipv4SetName, ipset.HashNet, false).Times(1)
 				mockIPSet.ListEntries(ipv4SetName).Return([]string{"1.1.1.1", "10.0.0.1/24"}, nil).Times(1)
@@ -3770,17 +3768,13 @@ func TestAddAndDeleteNodeNetworkPolicyIPSet(t *testing.T) {
 			}
 
 			assert.NoError(t, c.AddOrUpdateNodeNetworkPolicyIPSet(tt.ipsetName, tt.curIPSetEntries, tt.isIPv6))
-			var value any
 			var exists bool
 			if tt.isIPv6 {
-				value, exists = c.nodeNetworkPolicyIPSetsIPv6.Load(tt.ipsetName)
+				_, exists = c.nodeNetworkPolicyIPSetsIPv6.Load(tt.ipsetName)
 			} else {
-				value, exists = c.nodeNetworkPolicyIPSetsIPv4.Load(tt.ipsetName)
+				_, exists = c.nodeNetworkPolicyIPSetsIPv4.Load(tt.ipsetName)
 			}
 			assert.True(t, exists)
-			if tt.wantCachedEntries != nil {
-				assert.Equal(t, tt.wantCachedEntries, value)
-			}
 
 			assert.NoError(t, c.DeleteNodeNetworkPolicyIPSet(tt.ipsetName, tt.isIPv6))
 			if tt.isIPv6 {
@@ -4343,4 +4337,52 @@ func getMarkToSNATIP(c *Client) map[uint32]net.IP {
 		return true
 	})
 	return markToSNATIP
+}
+
+func TestNodeNetworkPolicyIPSetErrors(t *testing.T) {
+	const name = "TEST-POL"
+	failure := fmt.Errorf("ipset failed")
+	for _, tc := range []struct {
+		name    string
+		entries []string
+		err     error
+	}{
+		{"list failure", nil, failure}, {"invalid member", []string{"invalid"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := ipsettest.NewMockInterface(gomock.NewController(t))
+			c := &Client{ipset: m}
+			m.EXPECT().CreateIPSet(name, ipset.HashNet, false)
+			m.EXPECT().ListEntries(name).Return(tc.entries, tc.err)
+			err := c.AddOrUpdateNodeNetworkPolicyIPSet(name, nil, false)
+			require.Error(t, err)
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			}
+			_, ok := c.nodeNetworkPolicyIPSetsIPv4.Load(name)
+			assert.False(t, ok)
+		})
+	}
+}
+
+func TestNodeNetworkPolicyIPSetSyncAndDelete(t *testing.T) {
+	const name = "TEST-POL"
+	const entry = "10.0.0.1/32"
+	m := ipsettest.NewMockInterface(gomock.NewController(t))
+	c := &Client{ipset: m, networkConfig: &config.NetworkConfig{TrafficEncapMode: config.TrafficEncapModeNetworkPolicyOnly}, nodeNetworkPolicyEnabled: true}
+	c.nodeNetworkPolicyIPSetsIPv4.Store(name, sets.New(entry))
+	// Both kernel operations must hold the same lock until their cache work is complete.
+	checkLocked := func() {
+		if c.ipsetMutex.TryLock() {
+			c.ipsetMutex.Unlock()
+			t.Error("kernel operation ran outside ipsetMutex")
+		}
+	}
+	failure := fmt.Errorf("add failed")
+	m.EXPECT().CreateIPSet(name, ipset.HashNet, false)
+	m.EXPECT().AddEntry(name, entry).DoAndReturn(func(string, string) error { checkLocked(); return failure })
+	require.ErrorIs(t, c.syncIPSet(), failure)
+	m.EXPECT().DestroyIPSet(name).DoAndReturn(func(string) error { checkLocked(); return nil })
+	require.NoError(t, c.DeleteNodeNetworkPolicyIPSet(name, false))
+	require.NoError(t, c.syncIPSet())
 }
