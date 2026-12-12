@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -221,6 +222,7 @@ func TestSyncIPSet(t *testing.T) {
 	_, podCIDR, _ := net.ParseCIDR(podCIDRStr)
 	podCIDRv6Str := "2001:ab03:cd04:55ef::/64"
 	_, podCIDRv6, _ := net.ParseCIDR(podCIDRv6Str)
+	addEntryErr := fmt.Errorf("add entry failed")
 	tests := []struct {
 		name                        string
 		proxyAll                    bool
@@ -235,6 +237,7 @@ func TestSyncIPSet(t *testing.T) {
 		nodeNetworkPolicyIPSetsIPv4 map[string]sets.Set[string]
 		nodeNetworkPolicyIPSetsIPv6 map[string]sets.Set[string]
 		expectedCalls               func(ipset *ipsettest.MockInterfaceMockRecorder)
+		expectedErr                 error
 	}{
 		{
 			name: "networkPolicyOnly",
@@ -341,6 +344,21 @@ func TestSyncIPSet(t *testing.T) {
 				mockIPSet.CreateIPSet(localAntreaFlexibleIPAMPodIP6Set, ipset.HashIP, true)
 			},
 		},
+		{
+			name:                     "nodeNetworkPolicy AddEntry error",
+			nodeNetworkPolicyEnabled: true,
+			networkConfig: &config.NetworkConfig{
+				TrafficEncapMode: config.TrafficEncapModeNetworkPolicyOnly,
+			},
+			nodeNetworkPolicyIPSetsIPv4: map[string]sets.Set[string]{
+				"ANTREA-POL-RULE1-4": sets.New[string]("1.1.1.1/32"),
+			},
+			expectedCalls: func(mockIPSet *ipsettest.MockInterfaceMockRecorder) {
+				mockIPSet.CreateIPSet("ANTREA-POL-RULE1-4", ipset.HashNet, false)
+				mockIPSet.AddEntry("ANTREA-POL-RULE1-4", "1.1.1.1/32").Return(addEntryErr)
+			},
+			expectedErr: addEntryErr,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -376,7 +394,12 @@ func TestSyncIPSet(t *testing.T) {
 				c.nodeNetworkPolicyIPSetsIPv6.Store(set, ips)
 			}
 			tt.expectedCalls(ipset.EXPECT())
-			assert.NoError(t, c.syncIPSet())
+			err := c.syncIPSet()
+			if tt.expectedErr != nil {
+				assert.ErrorIs(t, err, tt.expectedErr)
+			} else {
+				assert.NoError(t, err)
+			}
 		})
 	}
 }
@@ -3653,13 +3676,12 @@ func TestAddAndDeleteNodeNetworkPolicyIPSet(t *testing.T) {
 	ipv6Net3 := "fec0::3333/128"
 
 	tests := []struct {
-		name              string
-		ipsetName         string
-		prevIPSetEntries  sets.Set[string]
-		curIPSetEntries   sets.Set[string]
-		wantCachedEntries sets.Set[string]
-		isIPv6            bool
-		expectedCalls     func(mockIPSet *ipsettest.MockInterfaceMockRecorder)
+		name             string
+		ipsetName        string
+		prevIPSetEntries sets.Set[string]
+		curIPSetEntries  sets.Set[string]
+		isIPv6           bool
+		expectedCalls    func(mockIPSet *ipsettest.MockInterfaceMockRecorder)
 	}{
 		{
 			name:            "IPv4, add an ipset and delete it",
@@ -3689,10 +3711,9 @@ func TestAddAndDeleteNodeNetworkPolicyIPSet(t *testing.T) {
 			},
 		},
 		{
-			name:              "IPv4, normalize kernel entries",
-			ipsetName:         ipv4SetName,
-			curIPSetEntries:   sets.New[string]("1.1.1.1/32", "10.0.0.0/24", "3.3.3.3/32"),
-			wantCachedEntries: sets.New[string]("1.1.1.1/32", "10.0.0.0/24", "3.3.3.3/32"),
+			name:            "IPv4, normalize kernel entries",
+			ipsetName:       ipv4SetName,
+			curIPSetEntries: sets.New[string]("1.1.1.1/32", "10.0.0.0/24", "3.3.3.3/32"),
 			expectedCalls: func(mockIPSet *ipsettest.MockInterfaceMockRecorder) {
 				mockIPSet.CreateIPSet(ipv4SetName, ipset.HashNet, false).Times(1)
 				mockIPSet.ListEntries(ipv4SetName).Return([]string{"1.1.1.1", "10.0.0.1/24"}, nil).Times(1)
@@ -3770,17 +3791,13 @@ func TestAddAndDeleteNodeNetworkPolicyIPSet(t *testing.T) {
 			}
 
 			assert.NoError(t, c.AddOrUpdateNodeNetworkPolicyIPSet(tt.ipsetName, tt.curIPSetEntries, tt.isIPv6))
-			var value any
 			var exists bool
 			if tt.isIPv6 {
-				value, exists = c.nodeNetworkPolicyIPSetsIPv6.Load(tt.ipsetName)
+				_, exists = c.nodeNetworkPolicyIPSetsIPv6.Load(tt.ipsetName)
 			} else {
-				value, exists = c.nodeNetworkPolicyIPSetsIPv4.Load(tt.ipsetName)
+				_, exists = c.nodeNetworkPolicyIPSetsIPv4.Load(tt.ipsetName)
 			}
 			assert.True(t, exists)
-			if tt.wantCachedEntries != nil {
-				assert.Equal(t, tt.wantCachedEntries, value)
-			}
 
 			assert.NoError(t, c.DeleteNodeNetworkPolicyIPSet(tt.ipsetName, tt.isIPv6))
 			if tt.isIPv6 {
@@ -4343,4 +4360,193 @@ func getMarkToSNATIP(c *Client) map[uint32]net.IP {
 		return true
 	})
 	return markToSNATIP
+}
+
+func TestNodeNetworkPolicyIPSetErrors(t *testing.T) {
+	const name = "TEST-POL"
+	failure := fmt.Errorf("ipset failed")
+	tests := []struct {
+		name    string
+		entries []string
+		err     error
+	}{
+		{
+			name: "list failure",
+			err:  failure,
+		},
+		{
+			name:    "invalid member",
+			entries: []string{"invalid"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := ipsettest.NewMockInterface(gomock.NewController(t))
+			c := &Client{ipset: m}
+			m.EXPECT().CreateIPSet(name, ipset.HashNet, false)
+			m.EXPECT().ListEntries(name).Return(tc.entries, tc.err)
+			err := c.AddOrUpdateNodeNetworkPolicyIPSet(name, nil, false)
+			require.Error(t, err)
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			}
+			_, ok := c.nodeNetworkPolicyIPSetsIPv4.Load(name)
+			assert.False(t, ok)
+		})
+	}
+}
+
+// newStatefulIPSet returns an ipset mock backed by kernelSets, modeling the semantics of
+// pkg/agent/util/ipset ("create -exist" keeps existing members, "destroy" removes the set,
+// "add"/"del"/"list" fail on a missing set). *beforeCreate and *afterDestroy, if non-nil,
+// let a test trigger another Client operation at an exact point of the one under test.
+func newStatefulIPSet(
+	ctrl *gomock.Controller,
+	kernelSets map[string]sets.Set[string],
+	beforeCreate, afterDestroy *func(name string),
+) *ipsettest.MockInterface {
+	var mu sync.Mutex
+	mockIPSet := ipsettest.NewMockInterface(ctrl)
+	mockIPSet.EXPECT().CreateIPSet(gomock.Any(), ipset.HashNet, gomock.Any()).DoAndReturn(func(name string, _ ipset.SetType, _ bool) error {
+		if *beforeCreate != nil {
+			(*beforeCreate)(name)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if _, ok := kernelSets[name]; !ok {
+			kernelSets[name] = sets.New[string]()
+		}
+		return nil
+	}).AnyTimes()
+	mockIPSet.EXPECT().DestroyIPSet(gomock.Any()).DoAndReturn(func(name string) error {
+		mu.Lock()
+		delete(kernelSets, name)
+		mu.Unlock()
+		if *afterDestroy != nil {
+			(*afterDestroy)(name)
+		}
+		return nil
+	}).AnyTimes()
+	mockIPSet.EXPECT().AddEntry(gomock.Any(), gomock.Any()).DoAndReturn(func(name, entry string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		members, ok := kernelSets[name]
+		if !ok {
+			return fmt.Errorf("ipset %s does not exist", name)
+		}
+		members.Insert(entry)
+		return nil
+	}).AnyTimes()
+	mockIPSet.EXPECT().DelEntry(gomock.Any(), gomock.Any()).DoAndReturn(func(name, entry string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		members, ok := kernelSets[name]
+		if !ok {
+			return fmt.Errorf("ipset %s does not exist", name)
+		}
+		members.Delete(entry)
+		return nil
+	}).AnyTimes()
+	mockIPSet.EXPECT().ListEntries(gomock.Any()).DoAndReturn(func(name string) ([]string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		members, ok := kernelSets[name]
+		if !ok {
+			return nil, fmt.Errorf("ipset %s does not exist", name)
+		}
+		return sets.List(members), nil
+	}).AnyTimes()
+	return mockIPSet
+}
+
+func TestNodeNetworkPolicyIPSetSyncDeleteRace(t *testing.T) {
+	const setName = "ANTREA-POL-RULE1-4"
+	oldMembers := sets.New[string]("1.1.1.1/32", "2.2.2.2/32")
+	newMembers := sets.New[string]("3.3.3.3/32", "4.4.4.4/32")
+
+	tests := []struct {
+		name string
+		run  func(t *testing.T, c *Client, beforeCreate, afterDestroy *func(name string))
+	}{
+		{
+			name: "sequential delete then sync (control)",
+			run: func(t *testing.T, c *Client, _, _ *func(name string)) {
+				require.NoError(t, c.DeleteNodeNetworkPolicyIPSet(setName, false))
+				require.NoError(t, c.syncIPSet())
+			},
+		},
+		{
+			// The sync has loaded the cache entry, then a delete attempts to run before the sync's CreateIPSet.
+			name: "delete between sync's cache read and CreateIPSet",
+			run: func(t *testing.T, c *Client, beforeCreate, _ *func(name string)) {
+				deleteErrCh := make(chan error, 1)
+				*beforeCreate = func(name string) {
+					if name != setName {
+						return
+					}
+					*beforeCreate = nil
+					go func() {
+						deleteErrCh <- c.DeleteNodeNetworkPolicyIPSet(setName, false)
+					}()
+					// Let the concurrent delete run immediately if no lock serializes it with syncIPSet.
+					select {
+					case err := <-deleteErrCh:
+						deleteErrCh <- err
+					case <-time.After(50 * time.Millisecond):
+					}
+				}
+				require.NoError(t, c.syncIPSet())
+				require.NoError(t, <-deleteErrCh)
+			},
+		},
+		{
+			// The delete has destroyed the set, then a sync attempts to run before the cache entry is removed.
+			name: "sync between delete's DestroyIPSet and cache delete",
+			run: func(t *testing.T, c *Client, _, afterDestroy *func(name string)) {
+				syncErrCh := make(chan error, 1)
+				*afterDestroy = func(name string) {
+					if name != setName {
+						return
+					}
+					*afterDestroy = nil
+					go func() {
+						syncErrCh <- c.syncIPSet()
+					}()
+					// Let the concurrent sync run immediately if no lock serializes it with DeleteNodeNetworkPolicyIPSet.
+					select {
+					case err := <-syncErrCh:
+						syncErrCh <- err
+					case <-time.After(50 * time.Millisecond):
+					}
+				}
+				require.NoError(t, c.DeleteNodeNetworkPolicyIPSet(setName, false))
+				require.NoError(t, <-syncErrCh)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			kernelSets := map[string]sets.Set[string]{}
+			var beforeCreate, afterDestroy func(name string)
+			c := &Client{
+				ipset:                    newStatefulIPSet(ctrl, kernelSets, &beforeCreate, &afterDestroy),
+				networkConfig:            &config.NetworkConfig{TrafficEncapMode: config.TrafficEncapModeNetworkPolicyOnly},
+				nodeNetworkPolicyEnabled: true,
+			}
+
+			require.NoError(t, c.AddOrUpdateNodeNetworkPolicyIPSet(setName, oldMembers.Clone(), false))
+			require.Equal(t, oldMembers, kernelSets[setName])
+
+			tt.run(t, c, &beforeCreate, &afterDestroy)
+
+			_, cached := c.nodeNetworkPolicyIPSetsIPv4.Load(setName)
+			assert.False(t, cached, "ipset should not be cached after it was deleted")
+			assert.NotContains(t, kernelSets, setName, "ipset should not exist after it was deleted, kernel members: %v", sets.List(kernelSets[setName]))
+
+			// The rule ID, hence the ipset name, is reused with different members.
+			require.NoError(t, c.AddOrUpdateNodeNetworkPolicyIPSet(setName, newMembers.Clone(), false))
+			assert.Equal(t, sets.List(newMembers), sets.List(kernelSets[setName]), "reused ipset should only contain the new members")
+		})
+	}
 }
